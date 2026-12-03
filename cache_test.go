@@ -170,6 +170,44 @@ func TestOverwrite(t *testing.T) {
 	}
 }
 
+func TestInPlaceOverwriteMetadata(t *testing.T) {
+	var now uint32 = 100
+	cache := NewCacheCustomTimer(minBufSize, &mockTimer{nowCallback: func() uint32 { return now }})
+	key := []byte("key")
+	if err := cache.Set(key, []byte("first"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct {
+		now      uint32
+		value    string
+		ttl      int
+		expireAt uint32
+	}{
+		{100, "other", 0, 0},   // only the payload changes
+		{100, "again", 3, 103}, // only the TTL changes in the header
+		{100, "x", 3, 103},     // shrink within the original space
+		{103, "alive", 5, 108}, // overwrite an expired entry before lookup
+		{103, "", 0, 0},        // clear both the value and the TTL
+		{104, "", 0, 0},        // only the access time changes
+		{99, "back", 0, 0},     // the clock can move backwards
+	} {
+		now = step.now
+		if err := cache.Set(key, []byte(step.value), step.ttl); err != nil {
+			t.Fatal(err)
+		}
+		value, expireAt, err := cache.PeekWithExpiration(key)
+		if err != nil || string(value) != step.value || expireAt != step.expireAt {
+			t.Fatalf("step %d: got (%q, %d, %v), want (%q, %d, nil)", i, value, expireAt, err, step.value, step.expireAt)
+		}
+		if got := cache.AverageAccessTime(); got != int64(now) {
+			t.Fatalf("step %d: average access time = %d, want %d", i, got, now)
+		}
+		if got := cache.OverwriteCount(); got != int64(i+1) {
+			t.Fatalf("step %d: overwrites = %d, want %d", i, got, i+1)
+		}
+	}
+}
+
 func TestGetOrSet(t *testing.T) {
 	cache := NewCache(1024)
 	key := []byte("abcd")
@@ -1361,6 +1399,78 @@ func BenchmarkCacheSet(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		binary.LittleEndian.PutUint64(key[:], uint64(i))
 		cache.Set(key[:], make([]byte, 8), 0)
+	}
+}
+
+func BenchmarkCacheWrite(b *testing.B) {
+	for _, name := range []string{"Insert64", "Grow16To73"} {
+		b.Run(name, func(b *testing.B) {
+			keys := smallCacheBenchmarkKeys(4096)
+			cache := NewCache(4 << 20)
+			var value [73]byte
+			grow := name == "Grow16To73"
+			size := 64
+			if grow {
+				size = len(value)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.StopTimer()
+			for done := 0; done < b.N; {
+				n := min(len(keys), b.N-done)
+				cache.Clear()
+				if grow {
+					for i := range keys[:n] {
+						if err := cache.Set(keys[i][:], value[:16], 0); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+				b.StartTimer()
+				for i := range keys[:n] {
+					if err := cache.Set(keys[i][:], value[:size], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				if cache.EntryCount() != int64(n) || cache.EvacuateCount() != 0 {
+					b.Fatal("unexpected eviction during batch")
+				}
+				done += n
+			}
+		})
+	}
+	for _, name := range []string{"Overwrite64", "Evict64"} {
+		b.Run(name, func(b *testing.B) {
+			n := 256
+			if name == "Evict64" {
+				n = 16384
+			}
+			keys := smallCacheBenchmarkKeys(n)
+			cache := NewCache(minBufSize)
+			var values [2][64]byte
+			values[1][0] = 1
+			for i := range keys {
+				if err := cache.Set(keys[i][:], values[1][:], 60); err != nil {
+					b.Fatal(err)
+				}
+			}
+			evictions := cache.EvacuateCount()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := cache.Set(keys[i&(n-1)][:], values[(i/n)&1][:], 60); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			if name == "Overwrite64" && cache.OverwriteCount() != int64(b.N) {
+				b.Fatal("expected all writes to overwrite live entries")
+			}
+			if name == "Evict64" && b.N >= n && cache.EvacuateCount() == evictions {
+				b.Fatal("expected writes to evict entries")
+			}
+		})
 	}
 }
 
