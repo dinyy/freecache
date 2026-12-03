@@ -57,8 +57,9 @@ type segment struct {
 	slotsData     []entryPtr // shared by the active slots
 }
 
-func newSegment(bufSize int, segId int, timer Timer) (seg segment) {
-	seg.rb = NewRingBuf(bufSize, 0)
+func (seg *segment) init(data []byte, segId int, timer Timer) {
+	bufSize := len(data)
+	seg.rb.data = data
 	seg.segId = segId
 	seg.timer = timer
 	seg.vacuumLen = int64(bufSize)
@@ -71,7 +72,6 @@ func newSegment(bufSize int, segId int, timer Timer) (seg segment) {
 	seg.slotMask = uint8(slots - 1)
 	seg.slotCap = 1
 	seg.slotsData = make([]entryPtr, slots)
-	return
 }
 
 func (seg *segment) slotID(hashVal uint64) uint8 {

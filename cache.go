@@ -14,6 +14,7 @@ const (
 	// segmentAndOpVal is bitwise AND applied to the hashVal to find the segment id.
 	segmentAndOpVal = 255
 	minBufSize      = 512 * 1024
+	ringBlockSize   = 512 * 1024
 )
 
 // Cache is a freecache instance.
@@ -46,8 +47,17 @@ func NewCacheCustomTimer(size int, timer Timer) (cache *Cache) {
 		timer = defaultTimer{}
 	}
 	cache = new(Cache)
-	for i := 0; i < segmentCount; i++ {
-		cache.segments[i] = newSegment(size/segmentCount, i, timer)
+	ringSize := size / segmentCount
+	// Keep adjacent rings on 64-byte boundaries and bound each shared allocation.
+	stride := (ringSize + 63) &^ 63
+	ringsPerBlock := max(1, ringBlockSize/stride)
+	var block []byte
+	for i := range cache.segments {
+		if len(block) == 0 {
+			block = make([]byte, min(ringsPerBlock, segmentCount-i)*stride)
+		}
+		cache.segments[i].init(block[:ringSize:ringSize], i, timer)
+		block = block[stride:]
 	}
 	return
 }

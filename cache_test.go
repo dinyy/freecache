@@ -849,6 +849,34 @@ func TestInt64Key(t *testing.T) {
 	}
 }
 
+func TestSegmentRingIsolation(t *testing.T) {
+	for _, size := range []int{minBufSize - 1, minBufSize + segmentCount + 1, 4 << 20} {
+		cache := NewCache(size)
+		want := max(size, minBufSize) / segmentCount
+		buf := make([]byte, want)
+		for i := range cache.segments {
+			rb := &cache.segments[i].rb
+			if len(rb.data) != want || cap(rb.data) != want {
+				t.Fatalf("cache size %d, segment %d: ring len/cap = %d/%d, want %d", size, i, len(rb.data), cap(rb.data), want)
+			}
+			for j := range buf {
+				buf[j] = byte(i)
+			}
+			if _, err := rb.Write(buf); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range cache.segments {
+			if _, err := cache.segments[i].rb.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Count(buf, []byte{byte(i)}) != want {
+				t.Fatalf("cache size %d, segment %d: another ring overwrote its data", size, i)
+			}
+		}
+	}
+}
+
 func TestSegmentIndexSize(t *testing.T) {
 	for _, tc := range []struct{ ringBytes, slots int }{
 		{minBufSize / segmentCount, 32},
@@ -858,7 +886,8 @@ func TestSegmentIndexSize(t *testing.T) {
 		{16384, 256},
 		{32768, 256},
 	} {
-		seg := newSegment(tc.ringBytes, 0, defaultTimer{})
+		var seg segment
+		seg.init(make([]byte, tc.ringBytes), 0, defaultTimer{})
 		if len(seg.slotsData) != tc.slots || int(seg.slotMask)+1 != tc.slots {
 			t.Errorf("%d-byte ring: got %d pointers and mask %#x, want %d slots",
 				tc.ringBytes, len(seg.slotsData), seg.slotMask, tc.slots)
