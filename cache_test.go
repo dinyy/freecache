@@ -1068,16 +1068,16 @@ func BenchmarkCacheSet(b *testing.B) {
 
 func BenchmarkParallelCacheSet(b *testing.B) {
 	cache := NewCache(256 * 1024 * 1024)
-	var key [8]byte
-
+	b.ReportAllocs()
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		counter := 0
-		b.ReportAllocs()
-
-		for pb.Next() {
-			binary.LittleEndian.PutUint64(key[:], uint64(counter))
-			cache.Set(key[:], make([]byte, 8), 0)
-			counter = counter + 1
+		var key, value [8]byte
+		for i := 0; pb.Next(); i++ {
+			binary.LittleEndian.PutUint64(key[:], uint64(i))
+			if err := cache.Set(key[:], value[:], 0); err != nil {
+				b.Error(err)
+				return
+			}
 		}
 	})
 }
@@ -1129,24 +1129,40 @@ func BenchmarkCacheGetFn(b *testing.B) {
 	b.Logf("b.N: %d; hit rate: %f", b.N, cache.HitRate())
 }
 
-func BenchmarkParallelCacheGet(b *testing.B) {
-	b.ReportAllocs()
-	b.StopTimer()
+const (
+	benchDataSize  = 10_000
+	benchBatchSize = 100
+	benchValueSize = 64
+)
+
+func newParallelReadBenchmarkCache(b *testing.B) (*Cache, [][]byte) {
+	b.Helper()
 	cache := NewCache(256 * 1024 * 1024)
-	buf := make([]byte, 64)
-	var key [8]byte
-	for i := 0; i < b.N; i++ {
-		binary.LittleEndian.PutUint64(key[:], uint64(i))
-		cache.Set(key[:], buf, 0)
+	keys := make([][]byte, benchDataSize)
+	var value [benchValueSize]byte
+	for i := range keys {
+		key := make([]byte, 8)
+		binary.LittleEndian.PutUint64(key, uint64(i))
+		if err := cache.Set(key, value[:], 0); err != nil {
+			b.Fatal(err)
+		}
+		keys[i] = key
 	}
-	b.StartTimer()
+	b.Cleanup(func() {
+		if misses := cache.MissCount(); misses != 0 {
+			b.Errorf("got %d misses reading preloaded keys", misses)
+		}
+	})
+	return cache, keys
+}
+
+func BenchmarkParallelCacheGet(b *testing.B) {
+	cache, keys := newParallelReadBenchmarkCache(b)
+	b.ReportAllocs()
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		counter := 0
-		b.ReportAllocs()
-		for pb.Next() {
-			binary.LittleEndian.PutUint64(key[:], uint64(counter))
-			cache.Get(key[:])
-			counter = counter + 1
+		for i := 0; pb.Next(); i++ {
+			cache.Get(keys[i%benchDataSize])
 		}
 	})
 }
@@ -1169,24 +1185,13 @@ func BenchmarkCacheGetWithBuf(b *testing.B) {
 }
 
 func BenchmarkParallelCacheGetWithBuf(b *testing.B) {
+	cache, keys := newParallelReadBenchmarkCache(b)
 	b.ReportAllocs()
-	b.StopTimer()
-	cache := NewCache(256 * 1024 * 1024)
-	var key [8]byte
-	buf := make([]byte, 64)
-	for i := 0; i < b.N; i++ {
-		binary.LittleEndian.PutUint64(key[:], uint64(i))
-		cache.Set(key[:], buf, 0)
-	}
-	b.StartTimer()
-
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		counter := 0
-		b.ReportAllocs()
-		for pb.Next() {
-			binary.LittleEndian.PutUint64(key[:], uint64(counter))
-			cache.GetWithBuf(key[:], buf)
-			counter = counter + 1
+		var buf [benchValueSize]byte
+		for i := 0; pb.Next(); i++ {
+			cache.GetWithBuf(keys[i%benchDataSize], buf[:])
 		}
 	})
 }
@@ -1206,61 +1211,28 @@ func BenchmarkCacheGetWithExpiration(b *testing.B) {
 	}
 }
 
-const (
-	benchDataSize  = 100_00
-	benchBatchSize = 100
-)
-
 func BenchmarkParallelCacheGetBatched(b *testing.B) {
+	cache, keys := newParallelReadBenchmarkCache(b)
 	b.ReportAllocs()
-	b.StopTimer()
-	cache := NewCache(256 * 1024 * 1024)
-	buf := make([]byte, 64)
-	var key [8]byte
-	for i := 0; i < benchDataSize; i++ {
-		binary.LittleEndian.PutUint64(key[:], uint64(i))
-		cache.Set(key[:], buf, 0)
-	}
-	b.StartTimer()
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		keys := make([][]byte, benchBatchSize)
-		for i := range keys {
-			keys[i] = make([]byte, 8)
-		}
-		i := 0
-		for pb.Next() {
-			for j := 0; j < benchBatchSize; j++ {
-				binary.LittleEndian.PutUint64(key[:], uint64((i+j)%benchDataSize))
-				cache.Get(key[:])
+		for i := 0; pb.Next(); i++ {
+			start := i % (benchDataSize - benchBatchSize + 1)
+			for _, key := range keys[start : start+benchBatchSize] {
+				cache.Get(key)
 			}
-			i++
 		}
 	})
 }
 
 func BenchmarkParallelCacheMultiGetBatched(b *testing.B) {
+	cache, keys := newParallelReadBenchmarkCache(b)
 	b.ReportAllocs()
-	b.StopTimer()
-	cache := NewCache(256 * 1024 * 1024)
-	buf := make([]byte, 64)
-	var key [8]byte
-	for i := 0; i < benchDataSize; i++ {
-		binary.LittleEndian.PutUint64(key[:], uint64(i))
-		cache.Set(key[:], buf, 0)
-	}
-	b.StartTimer()
+	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		keys := make([][]byte, benchBatchSize)
-		for i := range keys {
-			keys[i] = make([]byte, 8)
-		}
-		i := 0
-		for pb.Next() {
-			for j := 0; j < benchBatchSize; j++ {
-				binary.LittleEndian.PutUint64(keys[j], uint64((i+j)%benchDataSize))
-			}
-			cache.MultiGet(keys)
-			i++
+		for i := 0; pb.Next(); i++ {
+			start := i % (benchDataSize - benchBatchSize + 1)
+			cache.MultiGet(keys[start : start+benchBatchSize])
 		}
 	})
 }
