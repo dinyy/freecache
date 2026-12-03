@@ -688,6 +688,27 @@ func TestAverageAccessTimeWhenUpdateWithNewSpace(t *testing.T) {
 	}
 }
 
+func TestSameSecondHits(t *testing.T) {
+	now := uint32(100)
+	cache := NewCacheCustomTimer(minBufSize, &mockTimer{nowCallback: func() uint32 { return now }})
+	key, value := []byte("key"), []byte("value")
+	if err := cache.Set(key, value, 1); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if got, err := cache.Get(key); err != nil || !bytes.Equal(got, value) {
+			t.Fatalf("Get = %q, %v; want %q, nil", got, err, value)
+		}
+	}
+	if hits := cache.HitCount(); hits != 2 {
+		t.Fatalf("HitCount = %d, want 2", hits)
+	}
+	now++
+	if _, err := cache.Get(key); err != ErrNotFound {
+		t.Fatalf("Get at expiry = %v, want ErrNotFound", err)
+	}
+}
+
 func TestAverageAccessTimeWithClockRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name string
