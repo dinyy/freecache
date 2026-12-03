@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	mrand "math/rand"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1075,6 +1076,72 @@ func TestEvacuateCount(t *testing.T) {
 	}
 	if cache.EntryCount()+cache.EvacuateCount() != int64(n) {
 		t.Fatal(cache.EvacuateCount(), cache.EvacuateCount())
+	}
+}
+
+func smallCacheBenchmarkKeys(n int) [][8]byte {
+	keys := make([][8]byte, n)
+	for i := range keys {
+		binary.LittleEndian.PutUint64(keys[i][:], uint64(i))
+	}
+	return keys
+}
+
+func BenchmarkSmallCache(b *testing.B) {
+	for _, entries := range []int{0, 1, 32, 256, 4096} {
+		b.Run(fmt.Sprintf("entries=%d", entries), func(b *testing.B) {
+			keys := smallCacheBenchmarkKeys(entries)
+			var value [32]byte
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				cache := NewCache(minBufSize)
+				for _, key := range keys {
+					if err := cache.Set(key[:], value[:], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				runtime.KeepAlive(cache)
+			}
+		})
+	}
+}
+
+func BenchmarkSmallCacheRead(b *testing.B) {
+	for _, entries := range []int{32, 256, 4096} {
+		b.Run(fmt.Sprintf("entries=%d", entries), func(b *testing.B) {
+			keys := smallCacheBenchmarkKeys(entries)
+			cache := NewCache(minBufSize)
+			var buf [32]byte
+			for i := range keys {
+				if err := cache.Set(keys[i][:], buf[:], 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := cache.GetWithBuf(keys[i&(entries-1)][:], buf[:]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkSmallCacheClear(b *testing.B) {
+	keys := smallCacheBenchmarkKeys(32)
+	cache := NewCache(minBufSize)
+	var value [32]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range keys {
+			if err := cache.Set(keys[j][:], value[:], 0); err != nil {
+				b.Fatal(err)
+			}
+		}
+		cache.Clear()
 	}
 }
 
