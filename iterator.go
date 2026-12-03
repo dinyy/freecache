@@ -39,8 +39,8 @@ func (it *Iterator) nextForSegment(segIdx int) *Entry {
 	it.cache.locks[segIdx].Lock()
 	defer it.cache.locks[segIdx].Unlock()
 	seg := &it.cache.segments[segIdx]
-	for it.slotIdx < 256 {
-		entry := it.nextForSlot(seg, it.slotIdx)
+	for it.slotIdx <= int(seg.slotMask) {
+		entry := it.nextForSlot(seg, uint8(it.slotIdx))
 		if entry != nil {
 			return entry
 		}
@@ -50,9 +50,8 @@ func (it *Iterator) nextForSegment(segIdx int) *Entry {
 	return nil
 }
 
-func (it *Iterator) nextForSlot(seg *segment, slotId int) *Entry {
-	slotOff := int32(it.slotIdx) * seg.slotCap
-	slot := seg.slotsData[slotOff : slotOff+seg.slotLens[it.slotIdx] : slotOff+seg.slotCap]
+func (it *Iterator) nextForSlot(seg *segment, slotId uint8) *Entry {
+	slot := seg.getSlot(slotId)
 	for it.entryIdx < len(slot) {
 		ptr := slot[it.entryIdx]
 		it.entryIdx++

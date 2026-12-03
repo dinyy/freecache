@@ -35,12 +35,12 @@ type entryHdr struct {
 	reserved   uint16
 }
 
-// a segment contains 256 slots, a slot is an array of entry pointers ordered by hash16 value
-// the entry can be looked up by hash value of the key.
+// A segment indexes its ring buffer with up to 256 slots.
+// Each slot holds entry pointers ordered by hash16.
 type segment struct {
 	rb            RingBuf // ring buffer that stores data
 	segId         int
-	_             uint32
+	slotMask      uint8 // active slot count minus one, in the padding before the counters
 	missCount     int64
 	hitCount      int64
 	entryCount    int64
@@ -54,7 +54,7 @@ type segment struct {
 	vacuumLen     int64      // up to vacuumLen, new data can be written without overwriting old data.
 	slotLens      [256]int32 // The actual length for every slot.
 	slotCap       int32      // max number of entry pointers a slot can hold.
-	slotsData     []entryPtr // shared by all 256 slots
+	slotsData     []entryPtr // shared by the active slots
 }
 
 func newSegment(bufSize int, segId int, timer Timer) (seg segment) {
@@ -62,9 +62,20 @@ func newSegment(bufSize int, segId int, timer Timer) (seg segment) {
 	seg.segId = segId
 	seg.timer = timer
 	seg.vacuumLen = int64(bufSize)
+	// Use a power of two so lookup can mask the hash. Keep the initial
+	// index within a quarter of the ring size on small caches.
+	slots := len(seg.slotLens)
+	for slots > 1 && slots*HASH_ENTRY_SIZE > bufSize/4 {
+		slots /= 2
+	}
+	seg.slotMask = uint8(slots - 1)
 	seg.slotCap = 1
-	seg.slotsData = make([]entryPtr, 256*seg.slotCap)
+	seg.slotsData = make([]entryPtr, slots)
 	return
+}
+
+func (seg *segment) slotID(hashVal uint64) uint8 {
+	return uint8(hashVal>>8) & seg.slotMask
 }
 
 // expireAtFrom converts a relative TTL in seconds into an absolute unix
@@ -100,7 +111,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 	now := seg.timer.Now()
 	expireAt := expireAtFrom(now, expireSeconds)
 
-	slotId := uint8(hashVal >> 8)
+	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
@@ -174,7 +185,7 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 		return ErrLargeKey
 	}
 
-	slotId := uint8(hashVal >> 8)
+	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
@@ -290,7 +301,7 @@ func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek
 }
 
 func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entryHdr, ptrOffset int64, err error) {
-	slotId := uint8(hashVal >> 8)
+	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
@@ -325,7 +336,7 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 }
 
 func (seg *segment) del(key []byte, hashVal uint64) (affected bool) {
-	slotId := uint8(hashVal >> 8)
+	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
@@ -337,7 +348,7 @@ func (seg *segment) del(key []byte, hashVal uint64) (affected bool) {
 }
 
 func (seg *segment) ttl(key []byte, hashVal uint64) (timeLeft uint32, err error) {
-	slotId := uint8(hashVal >> 8)
+	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
@@ -365,8 +376,8 @@ func (seg *segment) ttl(key []byte, hashVal uint64) (timeLeft uint32, err error)
 }
 
 func (seg *segment) expand() {
-	newSlotData := make([]entryPtr, seg.slotCap*2*256)
-	for i := 0; i < 256; i++ {
+	newSlotData := make([]entryPtr, 2*len(seg.slotsData))
+	for i := 0; i <= int(seg.slotMask); i++ {
 		off := int32(i) * seg.slotCap
 		copy(newSlotData[off*2:], seg.slotsData[off:off+seg.slotLens[i]])
 	}
@@ -476,11 +487,12 @@ func (seg *segment) clear() {
 	bufSize := len(seg.rb.data)
 	seg.rb.Reset(0)
 	seg.vacuumLen = int64(bufSize)
-	seg.slotCap = 1
-	seg.slotsData = make([]entryPtr, 256*seg.slotCap)
-	for i := 0; i < len(seg.slotLens); i++ {
-		seg.slotLens[i] = 0
+	slots := int(seg.slotMask) + 1
+	if seg.slotCap > 1 {
+		seg.slotCap = 1
+		seg.slotsData = make([]entryPtr, slots)
 	}
+	clear(seg.slotLens[:slots])
 
 	atomic.StoreInt64(&seg.hitCount, 0)
 	atomic.StoreInt64(&seg.missCount, 0)

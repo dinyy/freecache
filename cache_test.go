@@ -849,6 +849,74 @@ func TestInt64Key(t *testing.T) {
 	}
 }
 
+func TestSegmentIndexSize(t *testing.T) {
+	for _, tc := range []struct{ ringBytes, slots int }{
+		{minBufSize / segmentCount, 32},
+		{4095, 32},
+		{4096, 64},
+		{8192, 128},
+		{16384, 256},
+		{32768, 256},
+	} {
+		seg := newSegment(tc.ringBytes, 0, defaultTimer{})
+		if len(seg.slotsData) != tc.slots || int(seg.slotMask)+1 != tc.slots {
+			t.Errorf("%d-byte ring: got %d pointers and mask %#x, want %d slots",
+				tc.ringBytes, len(seg.slotsData), seg.slotMask, tc.slots)
+		}
+	}
+}
+
+func TestSmallCacheSlotCollisions(t *testing.T) {
+	cache := NewCacheCustomTimer(minBufSize, &mockTimer{nowCallback: func() uint32 { return 100 }})
+	seg := &cache.segments[0]
+	// Different 8-bit slot IDs fold onto the last slot. Equal hash16 values
+	// also require lookup to compare the keys after growing the slot.
+	keys := []string{"aa", "bb", "cc"}
+	hashes := []uint64{0xabcd7f00, 0xabcd3f00, 0xabcd5f00}
+	for i, key := range keys {
+		if err := seg.set([]byte(key), []byte(key), hashes[i], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seg.touch([]byte(keys[1]), hashes[1], 10); err != nil {
+		t.Fatal(err)
+	}
+	if ttl, err := seg.ttl([]byte(keys[1]), hashes[1]); err != nil || ttl != 10 {
+		t.Fatalf("ttl = %d, %v", ttl, err)
+	}
+	if !seg.del([]byte(keys[0]), hashes[0]) {
+		t.Fatal("failed to delete the first key")
+	}
+	seen := make(map[string]int)
+	it := cache.NewIterator()
+	for entry := it.Next(); entry != nil; entry = it.Next() {
+		seen[string(entry.Key)]++
+	}
+	if len(seen) != 2 || seen["bb"] != 1 || seen["cc"] != 1 {
+		t.Fatalf("iterator returned %v", seen)
+	}
+	for i := 1; i < len(keys); i++ {
+		value, _, err := seg.get([]byte(keys[i]), nil, hashes[i], false)
+		if err != nil || string(value) != keys[i] {
+			t.Fatalf("get %q = %q, %v", keys[i], value, err)
+		}
+	}
+	cache.Clear()
+	if seg.slotCap != 1 || len(seg.slotsData) != int(seg.slotMask)+1 || cache.NewIterator().Next() != nil {
+		t.Fatal("clear did not reset the expanded index")
+	}
+	if err := seg.set([]byte("bb"), []byte("new"), hashes[1], 0); err != nil {
+		t.Fatal(err)
+	}
+	if value, _, err := seg.get([]byte("bb"), nil, hashes[1], false); err != nil || string(value) != "new" {
+		t.Fatalf("get after clear = %q, %v", value, err)
+	}
+	cache.Clear()
+	if _, _, err := seg.get([]byte("bb"), nil, hashes[1], false); err != ErrNotFound {
+		t.Fatalf("get after reusing the initial index: %v", err)
+	}
+}
+
 func TestIterator(t *testing.T) {
 	cache := NewCache(1024)
 	count := 10000
