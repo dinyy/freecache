@@ -274,7 +274,7 @@ func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byt
 		value = make([]byte, hdr.valLen)
 	}
 
-	seg.rb.ReadAt(value, ptrOffset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
+	seg.rb.readFullAt(value, ptrOffset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
 	if !peek {
 		atomic.AddInt64(&seg.hitCount, 1)
 	}
@@ -315,7 +315,7 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 	ptr := &slot[idx]
 
 	var hdrBuf [ENTRY_HDR_SIZE]byte
-	seg.rb.ReadAt(hdrBuf[:], ptr.offset)
+	seg.rb.readFullAt(hdrBuf[:], ptr.offset)
 	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
 	if !peek {
 		now := seg.timer.Now()

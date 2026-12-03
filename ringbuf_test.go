@@ -1,8 +1,27 @@
 package freecache
 
 import (
+	"bytes"
 	"testing"
 )
+
+func TestRingBufReadFullAt(t *testing.T) {
+	const origin = 100
+	stream := []byte("abcdefghij")
+	rb := NewRingBuf(8, origin)
+	rb.Write(stream[:6])
+	rb.Write(stream[6:])
+	for off := rb.Begin(); off <= rb.End(); off++ {
+		for end := off; end <= rb.End(); end++ {
+			got := make([]byte, end-off)
+			rb.readFullAt(got, off)
+			want := stream[off-origin : end-origin]
+			if !bytes.Equal(got, want) {
+				t.Fatalf("read [%d, %d) = %q, want %q", off, end, got, want)
+			}
+		}
+	}
+}
 
 func TestRingBuf(t *testing.T) {
 	rb := NewRingBuf(16, 0)

@@ -877,6 +877,36 @@ func TestSegmentRingIsolation(t *testing.T) {
 	}
 }
 
+func TestGetAcrossRingBoundary(t *testing.T) {
+	key := []byte("key")
+	value := []byte("a value long enough to cross the end of the ring")
+	ringSize := minBufSize / segmentCount
+	// Leave the write cursor eight bytes from the end to split the header,
+	// or forty bytes from the end to split the value.
+	for _, tail := range []int{8, 40} {
+		cache := NewCacheCustomTimer(minBufSize, &mockTimer{nowCallback: func() uint32 { return 100 }})
+		padding := make([]byte, ringSize/4-ENTRY_HDR_SIZE-len(key))
+		for i := 0; i < 4; i++ {
+			if i == 3 {
+				padding = padding[:len(padding)-tail]
+			}
+			if err := cache.Set(key, padding, 0); err != nil {
+				t.Fatal(err)
+			}
+			if !cache.Del(key) {
+				t.Fatal("failed to delete the padding entry")
+			}
+		}
+		if err := cache.Set(key, value, 60); err != nil {
+			t.Fatal(err)
+		}
+		got, expireAt, err := cache.GetWithExpirationAndBuf(key, make([]byte, len(value)))
+		if err != nil || expireAt != 160 || !bytes.Equal(got, value) {
+			t.Errorf("%d bytes left: get = %q, expiry %d, err %v", tail, got, expireAt, err)
+		}
+	}
+}
+
 func TestSegmentIndexSize(t *testing.T) {
 	for _, tc := range []struct{ ringBytes, slots int }{
 		{minBufSize / segmentCount, 32},

@@ -80,6 +80,16 @@ func (rb *RingBuf) ReadAt(p []byte, off int64) (n int, err error) {
 	return
 }
 
+// readFullAt copies a range known to be resident in the ring.
+// A live entry's offset and length stay valid while its segment is locked.
+func (rb *RingBuf) readFullAt(p []byte, off int64) {
+	start := rb.getDataOff(off)
+	n := copy(p, rb.data[start:])
+	if n < len(p) {
+		copy(p[n:], rb.data)
+	}
+}
+
 func (rb *RingBuf) getDataOff(off int64) int {
 	var dataOff int
 	if rb.end-rb.begin < int64(len(rb.data)) {
