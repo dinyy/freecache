@@ -23,6 +23,44 @@ func TestRingBufReadFullAt(t *testing.T) {
 	}
 }
 
+func TestRingBufWriteEntry(t *testing.T) {
+	const size = 257
+	var hdr [ENTRY_HDR_SIZE]byte
+	for i := range hdr {
+		hdr[i] = byte(i + 1)
+	}
+	key, value := []byte("somekey"), []byte("a longer value")
+	fill := bytes.Repeat([]byte{0xff}, size)
+	write := func(rb *RingBuf, p []byte) {
+		t.Helper()
+		if n, err := rb.Write(p); n != len(p) || err != nil {
+			t.Fatalf("Write: got (%d, %v), want (%d, nil)", n, err, len(p))
+		}
+	}
+	for _, tc := range []struct{ keyLen, valLen, padding int }{
+		{0, 0, 1}, {len(key), 0, 8}, {0, len(value), 0},
+		{len(key), len(value), 0}, {len(key), len(value), 13},
+	} {
+		for start := 0; start < 2*size; start++ {
+			got, want := NewRingBuf(size, 100), NewRingBuf(size, 100)
+			for _, rb := range []*RingBuf{&got, &want} {
+				if start >= size {
+					write(rb, fill)
+				}
+				write(rb, fill[:start%size])
+			}
+			write(&want, hdr[:])
+			write(&want, key[:tc.keyLen])
+			write(&want, value[:tc.valLen])
+			want.Skip(int64(tc.padding))
+			got.writeEntry(&hdr, key[:tc.keyLen], value[:tc.valLen], int64(tc.padding))
+			if got.begin != want.begin || got.end != want.end || got.index != want.index || !bytes.Equal(got.data, want.data) {
+				t.Fatalf("start %d, lengths %+v: got %v, want %v (data equal: %t)", start, tc, &got, &want, bytes.Equal(got.data, want.data))
+			}
+		}
+	}
+}
+
 func TestRingBuf(t *testing.T) {
 	rb := NewRingBuf(16, 0)
 	for i := 0; i < 2; i++ {

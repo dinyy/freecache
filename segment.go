@@ -110,6 +110,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 	}
 	now := seg.timer.Now()
 	expireAt := expireAtFrom(now, expireSeconds)
+	valLen := uint32(len(value))
 
 	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
@@ -119,28 +120,25 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 	var hdrBuf [ENTRY_HDR_SIZE]byte
 	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
 	if match {
-		matchedPtr := &slot[idx]
-		seg.rb.ReadAt(hdrBuf[:], matchedPtr.offset)
-		hdr.slotId = slotId
-		hdr.hash16 = hash16
-		hdr.keyLen = uint16(len(key))
-		originAccessTime := hdr.accessTime
-		hdr.accessTime = now
-		hdr.expireAt = expireAt
-		hdr.valLen = uint32(len(value))
-		if hdr.valCap >= hdr.valLen {
-			// in place overwrite
-			atomic.AddInt64(&seg.totalTime, int64(hdr.accessTime)-int64(originAccessTime))
-			seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
-			seg.rb.WriteAt(value, matchedPtr.offset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
+		offset := slot[idx].offset
+		seg.rb.readFullAt(hdrBuf[:], offset)
+		if valLen <= hdr.valCap {
+			if hdr.accessTime != now || hdr.expireAt != expireAt || hdr.valLen != valLen {
+				if hdr.accessTime != now {
+					atomic.AddInt64(&seg.totalTime, int64(now)-int64(hdr.accessTime))
+				}
+				hdr.accessTime = now
+				hdr.expireAt = expireAt
+				hdr.valLen = valLen
+				_, _ = seg.rb.WriteAt(hdrBuf[:], offset)
+			}
+			_, _ = seg.rb.WriteAt(value, offset+ENTRY_HDR_SIZE+int64(len(key)))
 			atomic.AddInt64(&seg.overwrites, 1)
 			return
 		}
-		// avoid unnecessary memory copy.
 		seg.delEntryPtr(slotId, slot, idx)
-		match = false
 		// increase capacity and limit entry len.
-		for hdr.valCap < hdr.valLen {
+		for hdr.valCap < valLen {
 			hdr.valCap *= 2
 		}
 		if hdr.valCap > uint32(maxKeyValLen-len(key)) {
@@ -150,30 +148,24 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 		hdr.slotId = slotId
 		hdr.hash16 = hash16
 		hdr.keyLen = uint16(len(key))
-		hdr.accessTime = now
-		hdr.expireAt = expireAt
-		hdr.valLen = uint32(len(value))
-		hdr.valCap = uint32(len(value))
+		hdr.valCap = valLen
 		if hdr.valCap == 0 { // avoid infinite loop when increasing capacity.
 			hdr.valCap = 1
 		}
 	}
+	hdr.accessTime = now
+	hdr.expireAt = expireAt
+	hdr.valLen = valLen
 
 	entryLen := ENTRY_HDR_SIZE + int64(len(key)) + int64(hdr.valCap)
-	slotModified := seg.evacuate(entryLen, slotId, now)
-	if slotModified {
-		// the slot has been modified during evacuation, we need to looked up for the 'idx' again.
-		// otherwise there would be index out of bound error.
+	if seg.vacuumLen < entryLen && seg.evacuate(entryLen, slotId, now) {
+		// Evacuation changed this slot. Find the insertion index again.
 		slot = seg.getSlot(slotId)
-		idx, match = seg.lookup(slot, hash16, key)
-		// assert(match == false)
+		idx, _ = seg.lookup(slot, hash16, key)
 	}
 	newOff := seg.rb.End()
 	seg.insertEntryPtr(slotId, hash16, newOff, idx, hdr.keyLen)
-	seg.rb.Write(hdrBuf[:])
-	seg.rb.Write(key)
-	seg.rb.Write(value)
-	seg.rb.Skip(int64(hdr.valCap - hdr.valLen))
+	seg.rb.writeEntry(&hdrBuf, key, value, int64(hdr.valCap-hdr.valLen))
 	atomic.AddInt64(&seg.totalTime, int64(now))
 	atomic.AddInt64(&seg.totalCount, 1)
 	seg.vacuumLen -= entryLen
@@ -225,7 +217,7 @@ func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModi
 	consecutiveEvacuate := 0
 	for seg.vacuumLen < entryLen {
 		oldOff := seg.rb.End() + seg.vacuumLen - seg.rb.Size()
-		seg.rb.ReadAt(oldHdrBuf[:], oldOff)
+		seg.rb.readFullAt(oldHdrBuf[:], oldOff)
 		oldHdr := (*entryHdr)(unsafe.Pointer(&oldHdrBuf[0]))
 		oldEntryLen := ENTRY_HDR_SIZE + int64(oldHdr.keyLen) + int64(oldHdr.valCap)
 		if oldHdr.deleted {
@@ -238,7 +230,7 @@ func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModi
 		expired := isExpired(oldHdr.expireAt, now)
 		leastRecentUsed := int64(oldHdr.accessTime)*atomic.LoadInt64(&seg.totalCount) <= atomic.LoadInt64(&seg.totalTime)
 		if expired || leastRecentUsed || consecutiveEvacuate > 5 {
-			seg.delEntryPtrByOffset(oldHdr.slotId, oldHdr.hash16, oldOff)
+			seg.unlinkEntryPtrByOffset(oldHdr.slotId, oldHdr.hash16, oldOff)
 			if oldHdr.slotId == slotId {
 				slotModified = true
 			}
@@ -378,8 +370,12 @@ func (seg *segment) ttl(key []byte, hashVal uint64) (timeLeft uint32, err error)
 func (seg *segment) expand() {
 	newSlotData := make([]entryPtr, 2*len(seg.slotsData))
 	for i := 0; i <= int(seg.slotMask); i++ {
+		n := seg.slotLens[i]
+		if n == 0 {
+			continue
+		}
 		off := int32(i) * seg.slotCap
-		copy(newSlotData[off*2:], seg.slotsData[off:off+seg.slotLens[i]])
+		copy(newSlotData[off*2:], seg.slotsData[off:off+n])
 	}
 	seg.slotCap *= 2
 	seg.slotsData = newSlotData
@@ -408,13 +404,14 @@ func (seg *segment) insertEntryPtr(slotId uint8, hash16 uint16, offset int64, id
 	slot[idx].keyLen = keyLen
 }
 
-func (seg *segment) delEntryPtrByOffset(slotId uint8, hash16 uint16, offset int64) {
+// An evicted entry is reclaimed immediately, so only its index needs updating.
+func (seg *segment) unlinkEntryPtrByOffset(slotId uint8, hash16 uint16, offset int64) {
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookupByOff(slot, hash16, offset)
 	if !match {
 		return
 	}
-	seg.delEntryPtr(slotId, slot, idx)
+	seg.unlinkEntryPtr(slotId, slot, idx)
 }
 
 func (seg *segment) delEntryPtr(slotId uint8, slot []entryPtr, idx int) {
@@ -424,6 +421,10 @@ func (seg *segment) delEntryPtr(slotId uint8, slot []entryPtr, idx int) {
 	entryHdr := (*entryHdr)(unsafe.Pointer(&entryHdrBuf[0]))
 	entryHdr.deleted = true
 	seg.rb.WriteAt(entryHdrBuf[:], offset)
+	seg.unlinkEntryPtr(slotId, slot, idx)
+}
+
+func (seg *segment) unlinkEntryPtr(slotId uint8, slot []entryPtr, idx int) {
 	copy(slot[idx:], slot[idx+1:])
 	seg.slotLens[slotId]--
 	atomic.AddInt64(&seg.entryCount, -1)

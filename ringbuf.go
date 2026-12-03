@@ -125,6 +125,24 @@ func (rb *RingBuf) Slice(off, length int64) ([]byte, error) {
 	return buf, nil
 }
 
+// writeEntry appends a cache entry and advances past its reserved value space.
+// The full entry, including that space, fits within the ring.
+func (rb *RingBuf) writeEntry(hdr *[ENTRY_HDR_SIZE]byte, key, value []byte, padding int64) {
+	tail := rb.data[rb.index:]
+	used := len(hdr) + len(key) + len(value)
+	if used <= len(tail) {
+		copy(tail[:ENTRY_HDR_SIZE], hdr[:])
+		copy(tail[len(hdr):], key)
+		copy(tail[len(hdr)+len(key):], value)
+		rb.Skip(int64(used) + padding)
+		return
+	}
+	_, _ = rb.Write(hdr[:])
+	_, _ = rb.Write(key)
+	_, _ = rb.Write(value)
+	rb.Skip(padding)
+}
+
 func (rb *RingBuf) Write(p []byte) (n int, err error) {
 	if len(p) > len(rb.data) {
 		err = ErrOutOfRange
