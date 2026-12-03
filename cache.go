@@ -105,32 +105,52 @@ func (cache *Cache) Get(key []byte) (value []byte, err error) {
 // the duration of all keys in that segment), which can increase Get tail
 // latency when MultiGet and Get run concurrently.
 func (cache *Cache) MultiGet(keys [][]byte) (values [][]byte, errs []error) {
-	n := len(keys)
-	if n == 0 {
+	switch len(keys) {
+	case 0:
 		return nil, nil
+	case 1:
+		value, err := cache.Get(keys[0])
+		return [][]byte{value}, []error{err}
 	}
-	values = make([][]byte, n)
-	errs = make([]error, n)
+	return cache.getBatch(keys)
+}
+
+func (cache *Cache) getBatch(keys [][]byte) (values [][]byte, errs []error) {
 	type keyLoc struct {
-		idx     int
 		hashVal uint64
+		next    int
 	}
-	var groups [segmentCount][]keyLoc
-	for i, key := range keys {
-		hashVal := hashFunc(key)
+	var local [128]keyLoc
+	locs := local[:]
+	if len(keys) > len(locs) {
+		locs = make([]keyLoc, len(keys))
+	}
+
+	// Heads and links store the input index plus one, so zero ends a list.
+	// Prepending in reverse preserves input order within each segment.
+	var heads [segmentCount]int
+	for pos := len(keys); pos > 0; pos-- {
+		i := pos - 1
+		hashVal := hashFunc(keys[i])
 		segID := hashVal & segmentAndOpVal
-		groups[segID] = append(groups[segID], keyLoc{idx: i, hashVal: hashVal})
+		locs[i] = keyLoc{hashVal: hashVal, next: heads[segID]}
+		heads[segID] = pos
 	}
-	for segID := 0; segID < segmentCount; segID++ {
-		batch := groups[segID]
-		if len(batch) == 0 {
+
+	values = make([][]byte, len(keys))
+	errs = make([]error, len(keys))
+	for segID := range heads {
+		pos := heads[segID]
+		if pos == 0 {
 			continue
 		}
+		seg := &cache.segments[segID]
 		cache.locks[segID].Lock()
-		for _, loc := range batch {
-			value, _, err := cache.segments[segID].get(keys[loc.idx], nil, loc.hashVal, false)
-			values[loc.idx] = value
-			errs[loc.idx] = err
+		for pos != 0 {
+			i := pos - 1
+			loc := locs[i]
+			values[i], _, errs[i] = seg.get(keys[i], nil, loc.hashVal, false)
+			pos = loc.next
 		}
 		cache.locks[segID].Unlock()
 	}
