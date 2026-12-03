@@ -403,6 +403,89 @@ func TestMultiGet(t *testing.T) {
 	}
 }
 
+func multiGetTestKeys() (keys [segmentCount][]byte) {
+	for i, found := uint64(0), 0; found < len(keys); i++ {
+		var key [8]byte
+		binary.LittleEndian.PutUint64(key[:], i)
+		id := uint8(hashFunc(key[:]))
+		if keys[id] == nil {
+			keys[id] = key[:]
+			found++
+		}
+	}
+	return
+}
+
+func TestMultiGetAcrossSegments(t *testing.T) {
+	bySegment := multiGetTestKeys()
+	cache := NewCache(minBufSize)
+	for id, key := range bySegment {
+		if id%3 != 1 {
+			if err := cache.Set(key, key, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var hits, misses int64
+	for _, n := range []int{1, 8, 127, 128, 129, 2*segmentCount + 1} {
+		keys := make([][]byte, n)
+		for i := range keys {
+			keys[i] = bySegment[segmentCount-1-i%segmentCount]
+		}
+		values, errs := cache.MultiGet(keys)
+		if len(values) != n || len(errs) != n {
+			t.Fatalf("batch %d: got %d values and %d errors", n, len(values), len(errs))
+		}
+		for i, key := range keys {
+			if (segmentCount-1-i%segmentCount)%3 == 1 {
+				misses++
+				if values[i] != nil || errs[i] != ErrNotFound {
+					t.Fatalf("batch %d, index %d: got %q, %v for missing key", n, i, values[i], errs[i])
+				}
+			} else {
+				hits++
+				if errs[i] != nil || !bytes.Equal(values[i], key) {
+					t.Fatalf("batch %d, index %d: got %q, %v, want %q", n, i, values[i], errs[i], key)
+				}
+			}
+		}
+		if n > segmentCount {
+			values[0][0] ^= 0xff
+			if !bytes.Equal(values[segmentCount], keys[0]) {
+				t.Fatal("duplicate results share a value buffer")
+			}
+		}
+	}
+	if cache.HitCount() != hits || cache.MissCount() != misses {
+		t.Fatalf("hits/misses = %d/%d, want %d/%d", cache.HitCount(), cache.MissCount(), hits, misses)
+	}
+}
+
+func TestMultiGetOrderAtExpiration(t *testing.T) {
+	bySegment := multiGetTestKeys()
+	low, high := bySegment[0], bySegment[segmentCount-1]
+	timer := &mockTimer{nowCallback: func() uint32 { return 100 }}
+	cache := NewCacheCustomTimer(minBufSize, timer)
+	if err := cache.Set(low, low, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Set(high, high, 2); err != nil {
+		t.Fatal(err)
+	}
+	now := uint32(100)
+	timer.SetNowCallback(func() uint32 {
+		current := now
+		now++
+		return current
+	})
+	values, errs := cache.MultiGet([][]byte{high, low, high})
+	// The low segment reads at 100. The two high-segment reads straddle expiry.
+	if !bytes.Equal(values[0], high) || !bytes.Equal(values[1], low) || values[2] != nil ||
+		errs[0] != nil || errs[1] != nil || errs[2] != ErrNotFound {
+		t.Fatalf("values = %q, errors = %v", values, errs)
+	}
+}
+
 func TestGetWithExpirationAndBuf(t *testing.T) {
 	cache := NewCache(1024)
 	key := []byte("abcd")
@@ -1438,6 +1521,19 @@ func BenchmarkParallelCacheGetBatched(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkMultiGet(b *testing.B) {
+	cache, keys := newParallelReadBenchmarkCache(b)
+	for _, n := range []int{1, 8, 32, 100, 128, 129, 1024, 4096} {
+		b.Run(fmt.Sprintf("keys=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				start := i % (len(keys) - n + 1)
+				cache.MultiGet(keys[start : start+n])
+			}
+		})
+	}
 }
 
 func BenchmarkParallelCacheMultiGetBatched(b *testing.B) {
