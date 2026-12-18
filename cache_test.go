@@ -1604,6 +1604,99 @@ func BenchmarkParallelCacheGetWithBuf(b *testing.B) {
 	})
 }
 
+// Give each worker one resident key so that sharing of a mutex cache line
+// can be measured independently of contention on the same segment.
+func BenchmarkParallelSegmentRead(b *testing.B) {
+	for _, name := range []string{"Adjacent", "Spread", "SameSegment"} {
+		b.Run(name, func(b *testing.B) {
+			workers := runtime.GOMAXPROCS(0)
+			if workers > segmentCount {
+				b.Skip("requires at most one worker per segment")
+			}
+			stride := 1
+			switch name {
+			case "Spread":
+				stride = segmentCount / workers
+			case "SameSegment":
+				stride = 0
+			}
+			cache := NewCache(8 << 20)
+			keys := make([][8]byte, workers)
+			var id uint64
+			var value [benchValueSize]byte
+			for i := range keys {
+				for {
+					binary.LittleEndian.PutUint64(keys[i][:], id)
+					id++
+					if hashFunc(keys[i][:])&segmentAndOpVal == uint64(i*stride) {
+						break
+					}
+				}
+				value[0] = byte(i)
+				if err := cache.Set(keys[i][:], value[:], 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+			var workerID atomic.Uint32
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				i := int(workerID.Add(1)) - 1
+				var buf [benchValueSize]byte
+				for pb.Next() {
+					got, err := cache.GetWithBuf(keys[i][:], buf[:])
+					if err != nil || len(got) != len(buf) || got[0] != byte(i) {
+						b.Errorf("worker %d: incorrect value: %v, %v", i, got, err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			if cache.HitCount() != int64(b.N) || cache.MissCount() != 0 {
+				b.Fatal("expected all operations to be cache hits")
+			}
+		})
+	}
+}
+
+func BenchmarkParallelRandomRead(b *testing.B) {
+	for _, n := range []int{256, 1 << 18} {
+		b.Run(fmt.Sprintf("keys=%d", n), func(b *testing.B) {
+			cache := NewCache(max(4<<20, n*512))
+			keys := smallCacheBenchmarkKeys(n)
+			var value [256]byte
+			for i := range keys {
+				binary.LittleEndian.PutUint64(value[:], uint64(i))
+				if err := cache.Set(keys[i][:], value[:], 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if cache.EntryCount() != int64(n) || cache.EvacuateCount() != 0 {
+				b.Fatal("working set must remain resident")
+			}
+			var workerID atomic.Uint32
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				rng := mrand.New(mrand.NewSource(int64(workerID.Add(1))))
+				var buf [256]byte
+				for pb.Next() {
+					i := rng.Intn(n)
+					got, err := cache.GetWithBuf(keys[i][:], buf[:])
+					if err != nil || len(got) != len(buf) || binary.LittleEndian.Uint64(got) != uint64(i) {
+						b.Errorf("key %d: incorrect value or error: %v", i, err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			if cache.HitCount() != int64(b.N) || cache.MissCount() != 0 {
+				b.Fatal("expected all operations to be cache hits")
+			}
+		})
+	}
+}
+
 func BenchmarkCacheGetWithExpiration(b *testing.B) {
 	b.StopTimer()
 	cache := NewCache(256 * 1024 * 1024)
