@@ -208,6 +208,41 @@ func TestInPlaceOverwriteMetadata(t *testing.T) {
 	}
 }
 
+func TestInPlaceTouchMetadata(t *testing.T) {
+	var now uint32 = 100
+	cache := NewCacheCustomTimer(minBufSize, &mockTimer{nowCallback: func() uint32 { return now }})
+	key, value := []byte("key"), []byte("value")
+	if err := cache.Set(key, value, 60); err != nil {
+		t.Fatal(err)
+	}
+	for i, step := range []struct {
+		now      uint32
+		ttl      int
+		expireAt uint32
+	}{
+		{100, 60, 160}, // unchanged timestamp and expiry
+		{100, 30, 130}, // expiry changes in the same second
+		{101, 29, 130}, // only the access time changes
+		{99, 0, 0},     // roll the clock back and remove expiry
+		{99, 0, 0},     // unchanged timestamp without expiry
+	} {
+		now = step.now
+		if err := cache.Touch(key, step.ttl); err != nil {
+			t.Fatal(err)
+		}
+		got, expireAt, err := cache.PeekWithExpiration(key)
+		if err != nil || !bytes.Equal(got, value) || expireAt != step.expireAt {
+			t.Fatalf("step %d: got (%q, %d, %v), want (%q, %d, nil)", i, got, expireAt, err, value, step.expireAt)
+		}
+		if got := cache.AverageAccessTime(); got != int64(now) {
+			t.Fatalf("step %d: average access time = %d, want %d", i, got, now)
+		}
+		if got := cache.TouchedCount(); got != int64(i+1) {
+			t.Fatalf("step %d: touches = %d, want %d", i, got, i+1)
+		}
+	}
+}
+
 func TestGetOrSet(t *testing.T) {
 	cache := NewCache(1024)
 	key := []byte("abcd")
@@ -1304,6 +1339,50 @@ func TestConcurrentSet(t *testing.T) {
 	}
 }
 
+func TestConcurrentSameSegmentReadWrite(t *testing.T) {
+	const workers, ops = 8, 4096
+	cache := NewCache(8 << 20)
+	keys := benchmarkSegmentKeys(workers, 0)
+	var seed [64]byte
+	for i := range keys {
+		seed[0] = byte(i)
+		if err := cache.Set(keys[i][:], seed[:], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range keys {
+		go func(i int) {
+			defer wg.Done()
+			var value, buf [64]byte
+			value[0] = byte(i)
+			for op := 0; op < ops; op++ {
+				if op%10 == 0 {
+					value[1]++
+					if err := cache.Set(keys[i][:], value[:], 0); err != nil {
+						t.Errorf("worker %d: %v", i, err)
+						return
+					}
+				} else {
+					got, err := cache.GetWithBuf(keys[i][:], buf[:])
+					if err != nil || !bytes.Equal(got, value[:]) {
+						t.Errorf("worker %d: incorrect value, err: %v", i, err)
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	wantWrites := int64(workers * ((ops + 9) / 10))
+	wantHits := int64(workers*ops) - wantWrites
+	if cache.OverwriteCount() != wantWrites || cache.HitCount() != wantHits || cache.MissCount() != 0 {
+		t.Fatalf("counts: overwrites=%d, hits=%d, misses=%d; want %d, %d, 0",
+			cache.OverwriteCount(), cache.HitCount(), cache.MissCount(), wantWrites, wantHits)
+	}
+}
+
 func TestEvacuateCount(t *testing.T) {
 	cache := NewCache(1024 * 1024)
 	n := 100000
@@ -1604,6 +1683,21 @@ func BenchmarkParallelCacheGetWithBuf(b *testing.B) {
 	})
 }
 
+func benchmarkSegmentKeys(workers, stride int) [][8]byte {
+	keys := make([][8]byte, workers)
+	var id uint64
+	for i := range keys {
+		for {
+			binary.LittleEndian.PutUint64(keys[i][:], id)
+			id++
+			if hashFunc(keys[i][:])&segmentAndOpVal == uint64(i*stride) {
+				break
+			}
+		}
+	}
+	return keys
+}
+
 // Give each worker one resident key so that sharing of a mutex cache line
 // can be measured independently of contention on the same segment.
 func BenchmarkParallelSegmentRead(b *testing.B) {
@@ -1621,17 +1715,9 @@ func BenchmarkParallelSegmentRead(b *testing.B) {
 				stride = 0
 			}
 			cache := NewCache(8 << 20)
-			keys := make([][8]byte, workers)
-			var id uint64
+			keys := benchmarkSegmentKeys(workers, stride)
 			var value [benchValueSize]byte
 			for i := range keys {
-				for {
-					binary.LittleEndian.PutUint64(keys[i][:], id)
-					id++
-					if hashFunc(keys[i][:])&segmentAndOpVal == uint64(i*stride) {
-						break
-					}
-				}
 				value[0] = byte(i)
 				if err := cache.Set(keys[i][:], value[:], 0); err != nil {
 					b.Fatal(err)
@@ -1654,6 +1740,100 @@ func BenchmarkParallelSegmentRead(b *testing.B) {
 			b.StopTimer()
 			if cache.HitCount() != int64(b.N) || cache.MissCount() != 0 {
 				b.Fatal("expected all operations to be cache hits")
+			}
+		})
+	}
+}
+
+func BenchmarkParallelSegmentMixed(b *testing.B) {
+	for _, placement := range []string{"SameSegment", "Spread"} {
+		for _, workload := range []struct {
+			name       string
+			writeEvery int
+		}{
+			{"Read90Write10", 10},
+			{"Overwrite", 1},
+		} {
+			b.Run(placement+"/"+workload.name, func(b *testing.B) {
+				workers := runtime.GOMAXPROCS(0)
+				if workers > segmentCount {
+					b.Skip("requires at most one worker per segment")
+				}
+				stride := 0
+				if placement == "Spread" {
+					stride = segmentCount / workers
+				}
+				cache := NewCache(8 << 20)
+				keys := benchmarkSegmentKeys(workers, stride)
+				var seed [benchValueSize]byte
+				for i := range keys {
+					seed[0] = byte(i)
+					if err := cache.Set(keys[i][:], seed[:], 0); err != nil {
+						b.Fatal(err)
+					}
+				}
+				var workerID atomic.Uint32
+				b.ReportAllocs()
+				b.ResetTimer()
+				b.RunParallel(func(pb *testing.PB) {
+					i := int(workerID.Add(1)) - 1
+					var value, buf [benchValueSize]byte
+					value[0] = byte(i)
+					for op := 0; pb.Next(); op++ {
+						if op%workload.writeEvery == 0 {
+							value[1]++
+							if err := cache.Set(keys[i][:], value[:], 0); err != nil {
+								b.Error(err)
+								return
+							}
+						} else {
+							got, err := cache.GetWithBuf(keys[i][:], buf[:])
+							if err != nil || !bytes.Equal(got, value[:]) {
+								b.Errorf("worker %d: incorrect value, err: %v", i, err)
+								return
+							}
+						}
+					}
+				})
+				b.StopTimer()
+				if cache.HitCount()+cache.OverwriteCount() != int64(b.N) || cache.MissCount() != 0 {
+					b.Fatal("expected all operations to hit or overwrite resident keys")
+				}
+			})
+		}
+	}
+}
+
+type benchmarkClock uint32
+
+func (c *benchmarkClock) Now() uint32 { return uint32(*c) }
+
+func BenchmarkTouchMetadata(b *testing.B) {
+	for _, name := range []string{"SameSecond", "TTLChange", "NextSecond"} {
+		b.Run(name, func(b *testing.B) {
+			clock := benchmarkClock(100)
+			cache := NewCacheCustomTimer(minBufSize, &clock)
+			key := []byte("key")
+			if err := cache.Set(key, []byte("value"), 60); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ttl := 60
+				switch name {
+				case "TTLChange":
+					ttl += (i + 1) & 1
+				case "NextSecond":
+					clock++
+				}
+				if err := cache.Touch(key, ttl); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			if cache.TouchedCount() != int64(b.N) {
+				b.Fatal("unexpected touch count")
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package freecache
 import (
 	"errors"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -105,6 +106,17 @@ func expireAtFrom(now uint32, expireSeconds int) uint32 {
 	return expireAt
 }
 
+// addLockedCounter is used only while the segment mutex is held. Readers of
+// statistics do not take that mutex, so keep atomic access to the counter.
+// ARM64 can use a load and store instead of an atomic read-modify-write.
+func addLockedCounter(counter *int64, delta int64) {
+	if runtime.GOARCH == "arm64" {
+		atomic.StoreInt64(counter, atomic.LoadInt64(counter)+delta)
+	} else {
+		atomic.AddInt64(counter, delta)
+	}
+}
+
 func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (err error) {
 	if len(key) > 65535 {
 		return ErrLargeKey
@@ -131,7 +143,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 		if valLen <= hdr.valCap {
 			if hdr.accessTime != now || hdr.expireAt != expireAt || hdr.valLen != valLen {
 				if hdr.accessTime != now {
-					atomic.AddInt64(&seg.totalTime, int64(now)-int64(hdr.accessTime))
+					addLockedCounter(&seg.totalTime, int64(now)-int64(hdr.accessTime))
 				}
 				hdr.accessTime = now
 				hdr.expireAt = expireAt
@@ -139,7 +151,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 				_, _ = seg.rb.WriteAt(hdrBuf[:], offset)
 			}
 			_, _ = seg.rb.WriteAt(value, offset+ENTRY_HDR_SIZE+int64(len(key)))
-			atomic.AddInt64(&seg.overwrites, 1)
+			addLockedCounter(&seg.overwrites, 1)
 			return
 		}
 		seg.delEntryPtr(slotId, slot, idx)
@@ -172,8 +184,8 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 	newOff := seg.rb.End()
 	seg.insertEntryPtr(slotId, hash16, newOff, idx, hdr.keyLen)
 	seg.rb.writeEntry(&hdrBuf, key, value, int64(hdr.valCap-hdr.valLen))
-	atomic.AddInt64(&seg.totalTime, int64(now))
-	atomic.AddInt64(&seg.totalCount, 1)
+	addLockedCounter(&seg.totalTime, int64(now))
+	addLockedCounter(&seg.totalCount, 1)
 	seg.vacuumLen -= entryLen
 	return
 }
@@ -200,21 +212,23 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 	now := seg.timer.Now()
 	if isExpired(hdr.expireAt, now) {
 		seg.delEntryPtr(slotId, slot, idx)
-		atomic.AddInt64(&seg.totalExpired, 1)
+		addLockedCounter(&seg.totalExpired, 1)
 		err = ErrNotFound
-		atomic.AddInt64(&seg.missCount, 1)
+		addLockedCounter(&seg.missCount, 1)
 		return
 	}
 
 	expireAt := expireAtFrom(now, expireSeconds)
 
-	originAccessTime := hdr.accessTime
-	hdr.accessTime = now
-	hdr.expireAt = expireAt
-	// in place overwrite
-	atomic.AddInt64(&seg.totalTime, int64(hdr.accessTime)-int64(originAccessTime))
-	seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
-	atomic.AddInt64(&seg.touched, 1)
+	if hdr.accessTime != now || hdr.expireAt != expireAt {
+		if hdr.accessTime != now {
+			addLockedCounter(&seg.totalTime, int64(now)-int64(hdr.accessTime))
+		}
+		hdr.accessTime = now
+		hdr.expireAt = expireAt
+		seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
+	}
+	addLockedCounter(&seg.touched, 1)
 	return
 }
 
@@ -228,8 +242,8 @@ func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModi
 		oldEntryLen := ENTRY_HDR_SIZE + int64(oldHdr.keyLen) + int64(oldHdr.valCap)
 		if oldHdr.deleted {
 			consecutiveEvacuate = 0
-			atomic.AddInt64(&seg.totalTime, -int64(oldHdr.accessTime))
-			atomic.AddInt64(&seg.totalCount, -1)
+			addLockedCounter(&seg.totalTime, -int64(oldHdr.accessTime))
+			addLockedCounter(&seg.totalCount, -1)
 			seg.vacuumLen += oldEntryLen
 			continue
 		}
@@ -241,20 +255,20 @@ func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModi
 				slotModified = true
 			}
 			consecutiveEvacuate = 0
-			atomic.AddInt64(&seg.totalTime, -int64(oldHdr.accessTime))
-			atomic.AddInt64(&seg.totalCount, -1)
+			addLockedCounter(&seg.totalTime, -int64(oldHdr.accessTime))
+			addLockedCounter(&seg.totalCount, -1)
 			seg.vacuumLen += oldEntryLen
 			if expired {
-				atomic.AddInt64(&seg.totalExpired, 1)
+				addLockedCounter(&seg.totalExpired, 1)
 			} else {
-				atomic.AddInt64(&seg.totalEvacuate, 1)
+				addLockedCounter(&seg.totalEvacuate, 1)
 			}
 		} else {
 			// evacuate an old entry that has been accessed recently for better cache hit rate.
 			newOff := seg.rb.Evacuate(oldOff, int(oldEntryLen))
 			seg.updateEntryPtr(oldHdr.slotId, oldHdr.hash16, oldOff, newOff)
 			consecutiveEvacuate++
-			atomic.AddInt64(&seg.totalEvacuate, 1)
+			addLockedCounter(&seg.totalEvacuate, 1)
 		}
 	}
 	return
@@ -306,7 +320,7 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 	if !match {
 		err = ErrNotFound
 		if !peek {
-			atomic.AddInt64(&seg.missCount, 1)
+			addLockedCounter(&seg.missCount, 1)
 		}
 		return
 	}
@@ -319,13 +333,13 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 		now := seg.timer.Now()
 		if isExpired(hdr.expireAt, now) {
 			seg.delEntryPtr(slotId, slot, idx)
-			atomic.AddInt64(&seg.totalExpired, 1)
+			addLockedCounter(&seg.totalExpired, 1)
 			err = ErrNotFound
-			atomic.AddInt64(&seg.missCount, 1)
+			addLockedCounter(&seg.missCount, 1)
 			return
 		}
 		if now != hdr.accessTime {
-			atomic.AddInt64(&seg.totalTime, int64(now)-int64(hdr.accessTime))
+			addLockedCounter(&seg.totalTime, int64(now)-int64(hdr.accessTime))
 			hdr.accessTime = now
 			seg.rb.WriteAt(hdrBuf[:], ptr.offset)
 		}
@@ -402,7 +416,7 @@ func (seg *segment) insertEntryPtr(slotId uint8, hash16 uint16, offset int64, id
 		seg.expand()
 	}
 	seg.slotLens[slotId]++
-	atomic.AddInt64(&seg.entryCount, 1)
+	addLockedCounter(&seg.entryCount, 1)
 	slot := seg.getSlot(slotId)
 	copy(slot[idx+1:], slot[idx:])
 	slot[idx].offset = offset
@@ -433,7 +447,7 @@ func (seg *segment) delEntryPtr(slotId uint8, slot []entryPtr, idx int) {
 func (seg *segment) unlinkEntryPtr(slotId uint8, slot []entryPtr, idx int) {
 	copy(slot[idx:], slot[idx+1:])
 	seg.slotLens[slotId]--
-	atomic.AddInt64(&seg.entryCount, -1)
+	addLockedCounter(&seg.entryCount, -1)
 }
 
 func entryPtrIdx(slot []entryPtr, hash16 uint16) (idx int) {
