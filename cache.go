@@ -99,6 +99,8 @@ func (cache *Cache) Get(key []byte) (value []byte, err error) {
 // MultiGet returns values and errors for the given keys. The returned slices
 // have the same length as keys; values[i] and errs[i] correspond to keys[i].
 // A miss is represented by values[i] == nil and errs[i] == ErrNotFound.
+// Values can be modified independently. Large batches may store several
+// values in one allocation, so retaining a value can keep its block alive.
 // MultiGet reduces lock contention by grouping keys by segment and acquiring
 // each segment lock at most once.
 // Note that MultiGet holds each segment lock longer than a single Get (for

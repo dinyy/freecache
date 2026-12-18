@@ -1,6 +1,9 @@
 package freecache
 
-import "sync/atomic"
+import (
+	"math"
+	"sync/atomic"
+)
 
 const batchPrefetch = true
 
@@ -9,31 +12,33 @@ const batchPrefetch = true
 //go:noescape
 func prefetchRead(addr *byte)
 
-// getLargeBatch handles the ARM64 prefetch path. It uses the same shard
-// grouping and input order as getBatch, with a large-batch scratch allocation.
+// getLargeBatch uses the same shard grouping and input order as getBatch.
 func (cache *Cache) getLargeBatch(keys [][]byte) (values [][]byte, errs []error) {
+	// One-based links must fit in uint32. Lookup uses only the low 32 hash
+	// bits (segment, slot and hash16) and still compares the complete key.
+	if len(keys) > math.MaxUint32 {
+		return cache.getBatch(keys)
+	}
+	type keyLoc struct {
+		hashVal uint32
+		next    uint32
+	}
+
 	// Limit speculative cache traffic as concurrent large batches accumulate.
 	const maxPrefetchBatches = 4
 	running := cache.largeBatchReaders.Add(1)
 	defer cache.largeBatchReaders.Add(-1)
-	if running > maxPrefetchBatches {
-		return cache.getBatch(keys)
-	}
-	type keyLoc struct {
-		hashVal uint64
-		next    int
-	}
 	locs := make([]keyLoc, len(keys))
 
 	// Heads and links store the input index plus one, so zero ends a list.
 	// Prepending in reverse preserves input order within each segment.
-	var heads [segmentCount]int
+	var heads [segmentCount]uint32
 	for pos := len(keys); pos > 0; pos-- {
 		i := pos - 1
-		hashVal := hashFunc(keys[i])
+		hashVal := uint32(hashFunc(keys[i]))
 		segID := hashVal & segmentAndOpVal
 		locs[i] = keyLoc{hashVal: hashVal, next: heads[segID]}
-		heads[segID] = pos
+		heads[segID] = uint32(pos)
 	}
 
 	// Large, widely distributed batches amortize the cost of looking ahead.
@@ -41,15 +46,19 @@ func (cache *Cache) getLargeBatch(keys [][]byte) (values [][]byte, errs []error)
 		minPrefetchEntries = 256
 		prefetchDistance   = 4
 	)
-	active := 0
-	for _, head := range heads {
-		if head != 0 {
-			active++
+	prefetchBatch := false
+	if running <= maxPrefetchBatches {
+		active := 0
+		for _, head := range heads {
+			if head != 0 {
+				active++
+			}
 		}
+		prefetchBatch = active >= segmentCount/2
 	}
-	prefetchBatch := active >= segmentCount/2
 	values = make([][]byte, len(keys))
 	errs = make([]error, len(keys))
+	var buffers batchValueBuffers
 	for segID := range heads {
 		pos := heads[segID]
 		if pos == 0 {
@@ -74,14 +83,14 @@ func (cache *Cache) getLargeBatch(keys [][]byte) (values [][]byte, errs []error)
 				ahead = next.next
 				i := pos - 1
 				loc := locs[i]
-				values[i], _, errs[i] = seg.get(keys[i], nil, loc.hashVal, false)
+				values[i], errs[i] = seg.readBatchValue(keys[i], loc.hashVal, &buffers)
 				pos = loc.next
 			}
 		}
 		for pos != 0 {
 			i := pos - 1
 			loc := locs[i]
-			values[i], _, errs[i] = seg.get(keys[i], nil, loc.hashVal, false)
+			values[i], errs[i] = seg.readBatchValue(keys[i], loc.hashVal, &buffers)
 			pos = loc.next
 		}
 		seg.mu.Unlock()
@@ -91,9 +100,9 @@ func (cache *Cache) getLargeBatch(keys [][]byte) (values [][]byte, errs []error)
 
 // prefetchCandidate finds a possible resident entry from the hash fragment.
 // The caller holds the segment lock. The resulting address is used only as
-// a cache hint; get still performs the complete key lookup and expiry check.
-func (seg *segment) prefetchCandidate(hashVal uint64) *entryPtr {
-	slot := seg.getSlot(seg.slotID(hashVal))
+// a cache hint. locate still performs the full key and expiry checks.
+func (seg *segment) prefetchCandidate(hashVal uint32) *entryPtr {
+	slot := seg.getSlot(seg.slotID(uint64(hashVal)))
 	hash16 := uint16(hashVal >> 16)
 	idx := entryPtrIdx(slot, hash16)
 	if idx < len(slot) && slot[idx].hash16 == hash16 {
@@ -102,14 +111,14 @@ func (seg *segment) prefetchCandidate(hashVal uint64) *entryPtr {
 	return nil
 }
 
-func (seg *segment) prefetchKey(hashVal uint64) {
+func (seg *segment) prefetchKey(hashVal uint32) {
 	if ptr := seg.prefetchCandidate(hashVal); ptr != nil {
 		off := seg.rb.getDataOff(ptr.offset)
 		prefetchRead(&seg.rb.data[off])
 	}
 }
 
-func (seg *segment) prefetchWorthwhile(first, next uint64) bool {
+func (seg *segment) prefetchWorthwhile(first, next uint32) bool {
 	a, b := seg.prefetchCandidate(first), seg.prefetchCandidate(next)
 	if a == nil || b == nil {
 		return false

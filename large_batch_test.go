@@ -9,7 +9,7 @@ import (
 
 func TestLargeMultiGetValueOwnership(t *testing.T) {
 	cache := NewCache(4 << 20)
-	sizes := []int{0, 1, 7, 63, 64, 127, 255, 256, 257, 511, 512, 513, 1024}
+	sizes := []int{0, 1, 7, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025}
 	// Repeat every key, including a miss, across result buffers and batches.
 	keys := smallCacheBenchmarkKeys(len(sizes) + 1)
 	want := make([][]byte, len(sizes))
