@@ -1,0 +1,3 @@
+package freecache
+
+func segmentYield()

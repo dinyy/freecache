@@ -67,7 +67,7 @@ func NewCacheCustomTimer(size int, timer Timer) (cache *Cache) {
 func (cache *Cache) Set(key, value []byte, expireSeconds int) (err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	err = seg.set(key, value, hashVal, expireSeconds)
 	seg.mu.Unlock()
 	return
@@ -78,7 +78,7 @@ func (cache *Cache) Set(key, value []byte, expireSeconds int) (err error) {
 func (cache *Cache) Touch(key []byte, expireSeconds int) (err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	err = seg.touch(key, hashVal, expireSeconds)
 	seg.mu.Unlock()
 	return
@@ -88,7 +88,7 @@ func (cache *Cache) Touch(key []byte, expireSeconds int) (err error) {
 func (cache *Cache) Get(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRead()
 	value, _, err = seg.get(key, nil, hashVal, false)
 	seg.mu.Unlock()
 	return
@@ -143,7 +143,7 @@ func (cache *Cache) getBatch(keys [][]byte) (values [][]byte, errs []error) {
 			continue
 		}
 		seg := &cache.segments[segID]
-		seg.mu.Lock()
+		seg.lockRegular()
 		for pos != 0 {
 			i := pos - 1
 			loc := locs[i]
@@ -167,7 +167,7 @@ func (cache *Cache) getBatch(keys [][]byte) (values [][]byte, errs []error) {
 func (cache *Cache) GetFn(key []byte, fn func([]byte) error) (err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	defer seg.mu.Unlock()
 	err = seg.view(key, fn, hashVal, false)
 	return
@@ -178,7 +178,7 @@ func (cache *Cache) GetFn(key []byte, fn func([]byte) error) (err error) {
 func (cache *Cache) GetOrSet(key, value []byte, expireSeconds int) (retValue []byte, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	defer seg.mu.Unlock()
 
 	retValue, _, err = seg.get(key, nil, hashVal, false)
@@ -196,7 +196,7 @@ func (cache *Cache) GetOrSet(key, value []byte, expireSeconds int) (retValue []b
 func (cache *Cache) SetAndGet(key, value []byte, expireSeconds int) (retValue []byte, found bool, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	defer seg.mu.Unlock()
 
 	retValue, _, err = seg.get(key, nil, hashVal, false)
@@ -216,7 +216,7 @@ func (cache *Cache) SetAndGet(key, value []byte, expireSeconds int) (retValue []
 func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bool, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	defer seg.mu.Unlock()
 
 	retValue, _, err := seg.get(key, nil, hashVal, false)
@@ -239,7 +239,7 @@ func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bo
 func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRead()
 	value, _, err = seg.get(key, nil, hashVal, true)
 	seg.mu.Unlock()
 	return
@@ -251,7 +251,7 @@ func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 func (cache *Cache) PeekWithExpiration(key []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRead()
 	value, expireAt, err = seg.get(key, nil, hashVal, true)
 	seg.mu.Unlock()
 	return
@@ -271,7 +271,7 @@ func (cache *Cache) PeekWithExpiration(key []byte) (value []byte, expireAt uint3
 func (cache *Cache) PeekFn(key []byte, fn func([]byte) error) (err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	defer seg.mu.Unlock()
 	err = seg.view(key, fn, hashVal, true)
 	return
@@ -282,7 +282,7 @@ func (cache *Cache) PeekFn(key []byte, fn func([]byte) error) (err error) {
 func (cache *Cache) GetWithBuf(key, buf []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRead()
 	value, _, err = seg.get(key, buf, hashVal, false)
 	seg.mu.Unlock()
 	return
@@ -292,7 +292,7 @@ func (cache *Cache) GetWithBuf(key, buf []byte) (value []byte, err error) {
 func (cache *Cache) GetWithExpiration(key []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRead()
 	value, expireAt, err = seg.get(key, nil, hashVal, false)
 	seg.mu.Unlock()
 	return
@@ -303,7 +303,7 @@ func (cache *Cache) GetWithExpiration(key []byte) (value []byte, expireAt uint32
 func (cache *Cache) GetWithExpirationAndBuf(key []byte, buf []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRead()
 	value, expireAt, err = seg.get(key, buf, hashVal, false)
 	seg.mu.Unlock()
 	return
@@ -313,7 +313,7 @@ func (cache *Cache) GetWithExpirationAndBuf(key []byte, buf []byte) (value []byt
 func (cache *Cache) TTL(key []byte) (timeLeft uint32, err error) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	timeLeft, err = seg.ttl(key, hashVal)
 	seg.mu.Unlock()
 	return
@@ -323,7 +323,7 @@ func (cache *Cache) TTL(key []byte) (timeLeft uint32, err error) {
 func (cache *Cache) Del(key []byte) (affected bool) {
 	hashVal := hashFunc(key)
 	seg := &cache.segments[hashVal&segmentAndOpVal]
-	seg.mu.Lock()
+	seg.lockRegular()
 	affected = seg.del(key, hashVal)
 	seg.mu.Unlock()
 	return
@@ -449,7 +449,7 @@ func (cache *Cache) TouchedCount() (touchedCount int64) {
 func (cache *Cache) Clear() {
 	for i := range cache.segments {
 		seg := &cache.segments[i]
-		seg.mu.Lock()
+		seg.lockRegular()
 		seg.clear()
 		seg.mu.Unlock()
 	}
@@ -459,7 +459,7 @@ func (cache *Cache) Clear() {
 func (cache *Cache) ResetStatistics() {
 	for i := range cache.segments {
 		seg := &cache.segments[i]
-		seg.mu.Lock()
+		seg.lockRegular()
 		seg.resetStatistics()
 		seg.mu.Unlock()
 	}

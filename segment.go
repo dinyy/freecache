@@ -57,12 +57,13 @@ type segment struct {
 
 	totalEvacuate int64
 	totalExpired  int64
-	vacuumLen     int64      // bytes available without overwriting live data.
-	slotMask      uint8      // active slot count minus one.
-	_             [7]byte    // keep the segment stride a multiple of 64 bytes on 64-bit Go.
-	slotLens      [256]int32 // actual length of each slot.
-	slotCap       int32      // maximum number of entry pointers per slot.
-	slotsData     []entryPtr // shared by the active slots.
+	vacuumLen     int64 // bytes available without overwriting live data.
+	slotMask      uint8 // active slot count minus one.
+	// Reuse the padding after slotMask to keep the 64-byte segment stride.
+	spinState atomic.Uint32 // low bits: read-spin mode; high bits: regular waiters.
+	slotLens  [256]int32    // actual length of each slot.
+	slotCap   int32         // maximum number of entry pointers per slot.
+	slotsData []entryPtr    // shared by the active slots.
 }
 
 func (seg *segment) init(data []byte, timer Timer) {
@@ -274,6 +275,102 @@ func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModi
 	return
 }
 
+const (
+	spinOff uint32 = iota
+	spinProbe
+	spinActive
+	spinWaiterUnit uint32 = 1 << 2
+	spinModeMask   uint32 = spinWaiterUnit - 1
+)
+
+const (
+	spinProbeInterval  = 256
+	spinActiveInterval = 4096
+	spinRetries        = 16
+)
+
+// Sample contention infrequently. Once a shard has observed contention,
+// give the bounded spin path more hits before checking contention again.
+func (seg *segment) scheduleSpinProbe(count int64) {
+	mode := seg.spinState.Load()
+	if mode < spinWaiterUnit && (mode != spinActive || count&(spinActiveInterval-1) == 0) {
+		seg.spinState.CompareAndSwap(mode, spinProbe)
+	}
+}
+
+// The spin state is an advisory hint: sync.Mutex still protects every read
+// and write. Use ARM64 YIELD between failed attempts, then let sync.Mutex
+// handle longer waits. Compare-and-swap preserves any concurrently arriving
+// regular lock waiters.
+func (seg *segment) lockReadContended(mode uint32) {
+	if mode == spinProbe && seg.mu.TryLock() {
+		seg.spinState.CompareAndSwap(spinProbe, spinOff)
+		return
+	}
+	for i := 0; i < spinRetries; i++ {
+		if seg.mu.TryLock() {
+			if mode == spinProbe {
+				seg.spinState.CompareAndSwap(spinProbe, spinActive)
+			}
+			return
+		}
+		segmentYield()
+	}
+	seg.mu.Lock()
+	if mode == spinProbe {
+		seg.spinState.CompareAndSwap(spinProbe, spinActive)
+	}
+}
+
+// lockRead is used by the copying single-key read APIs. Other operations,
+// including callbacks and batches that may hold the lock for longer, use the
+// lockRegular path.
+func (seg *segment) lockRead() {
+	if runtime.GOARCH == "arm64" {
+		mode := seg.spinState.Load()
+		// These exact values also imply there are no regular waiters.
+		if mode == spinProbe || mode == spinActive {
+			seg.lockReadContended(mode)
+			return
+		}
+	}
+	seg.mu.Lock()
+}
+
+// Register contended regular acquisitions (writes, callbacks, and batches)
+// before waiting. Readers that arrive while these operations are queued use
+// the ordinary mutex path, which prevents ongoing spinning from overtaking
+// them. A reader already in its spin loop can still finish its bounded tries.
+func (seg *segment) lockRegular() {
+	if runtime.GOARCH == "arm64" {
+		if seg.mu.TryLock() {
+			return
+		}
+		seg.spinState.Add(spinWaiterUnit)
+		seg.mu.Lock()
+		seg.spinState.Add(^spinModeMask) // subtract one waiter
+		return
+	}
+	seg.mu.Lock()
+}
+
+// Clear the read-side hint without discarding waiters that registered
+// before acquiring the same mutex.
+func (seg *segment) resetSpinMode() {
+	for state := seg.spinState.Load(); state&spinModeMask != spinOff; state = seg.spinState.Load() {
+		if seg.spinState.CompareAndSwap(state, state&^spinModeMask) {
+			return
+		}
+	}
+}
+
+func (seg *segment) recordHit() {
+	count := seg.hitCount.Add(1)
+	if runtime.GOARCH == "arm64" && count&(spinProbeInterval-1) == 0 {
+		seg.scheduleSpinProbe(count)
+	}
+}
+
 func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byte, expireAt uint32, err error) {
 	hdr, ptrOffset, err := seg.locate(key, hashVal, peek)
 	if err != nil {
@@ -288,7 +385,7 @@ func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byt
 
 	seg.rb.readFullAt(value, ptrOffset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
 	if !peek {
-		seg.hitCount.Add(1)
+		seg.recordHit()
 	}
 	return
 }
@@ -307,7 +404,7 @@ func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek
 	}
 	err = fn(val)
 	if !peek {
-		seg.hitCount.Add(1)
+		seg.recordHit()
 	}
 	return
 }
@@ -501,6 +598,9 @@ func (seg *segment) resetStatistics() {
 	atomic.StoreInt64(&seg.totalExpired, 0)
 	atomic.StoreInt64(&seg.overwrites, 0)
 	seg.hitCount.Store(0)
+	if runtime.GOARCH == "arm64" {
+		seg.resetSpinMode()
+	}
 	atomic.StoreInt64(&seg.missCount, 0)
 }
 
@@ -516,6 +616,9 @@ func (seg *segment) clear() {
 	clear(seg.slotLens[:slots])
 
 	seg.hitCount.Store(0)
+	if runtime.GOARCH == "arm64" {
+		seg.resetSpinMode()
+	}
 	atomic.StoreInt64(&seg.missCount, 0)
 	atomic.StoreInt64(&seg.entryCount, 0)
 	atomic.StoreInt64(&seg.totalCount, 0)
