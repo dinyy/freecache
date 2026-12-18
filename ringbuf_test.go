@@ -96,3 +96,32 @@ func TestRingBuf(t *testing.T) {
 		rb.Reset(0)
 	}
 }
+
+func TestRingBufEqualAtEightBytes(t *testing.T) {
+	const size = 16
+	key := []byte{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0}
+	for start := 0; start < size; start++ {
+		rb := NewRingBuf(size, 100)
+		if _, err := rb.Write(make([]byte, start)); err != nil {
+			t.Fatal(err)
+		}
+		off := rb.End()
+		if _, err := rb.Write(key); err != nil {
+			t.Fatal(err)
+		}
+		if !rb.EqualAt(key, off) {
+			t.Fatalf("start %d: equal key did not match", start)
+		}
+		different := append([]byte(nil), key...)
+		for i := range different {
+			different[i] ^= 0xff
+			if rb.EqualAt(different, off) {
+				t.Fatalf("start %d: different byte %d matched", start, i)
+			}
+			different[i] ^= 0xff
+		}
+		if rb.EqualAt(key, rb.Begin()-1) || rb.EqualAt(key, rb.End()-7) {
+			t.Fatalf("start %d: out-of-range key matched", start)
+		}
+	}
+}
