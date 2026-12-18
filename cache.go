@@ -19,6 +19,8 @@ const (
 // Cache is a freecache instance.
 type Cache struct {
 	segments [segmentCount]segment
+	// Count in-flight large batches for ARM64 prefetch admission.
+	largeBatchReaders atomic.Int32
 }
 
 type Updater func(value []byte, found bool) (newValue []byte, replace bool, expireSeconds int)
@@ -109,6 +111,11 @@ func (cache *Cache) MultiGet(keys [][]byte) (values [][]byte, errs []error) {
 	case 1:
 		value, err := cache.Get(keys[0])
 		return [][]byte{value}, []error{err}
+	}
+	// A large batch can amortize the cost of ARM64 lookahead.
+	const minPrefetchBatchKeys = 4096
+	if batchPrefetch && len(keys) >= minPrefetchBatchKeys {
+		return cache.getLargeBatch(keys)
 	}
 	return cache.getBatch(keys)
 }
