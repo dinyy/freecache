@@ -2,6 +2,7 @@ package freecache
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -188,6 +189,9 @@ func (rb *RingBuf) EqualAt(p []byte, off int64) bool {
 	readOff := rb.getDataOff(off)
 	readEnd := readOff + len(p)
 	if readEnd <= len(rb.data) {
+		if len(p) == 8 {
+			return binary.NativeEndian.Uint64(p) == binary.NativeEndian.Uint64(rb.data[readOff:readEnd])
+		}
 		return bytes.Equal(p, rb.data[readOff:readEnd])
 	} else {
 		firstLen := len(rb.data) - readOff

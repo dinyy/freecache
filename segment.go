@@ -1,6 +1,7 @@
 package freecache
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"runtime"
@@ -36,6 +37,12 @@ type entryHdr struct {
 	slotId     uint8
 	reserved   uint16
 }
+
+const (
+	entryExpireAtOffset = int(unsafe.Offsetof(entryHdr{}.expireAt))
+	entryValLenOffset   = int(unsafe.Offsetof(entryHdr{}.valLen))
+	entryReadHeaderSize = entryValLenOffset + 4
+)
 
 // A segment indexes its ring buffer with up to 256 slots.
 // Each slot holds entry pointers ordered by hash16.
@@ -372,18 +379,17 @@ func (seg *segment) recordHit() {
 }
 
 func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byte, expireAt uint32, err error) {
-	hdr, ptrOffset, err := seg.locate(key, hashVal, peek)
+	valuePos, valLen, expiry, err := seg.locate(key, hashVal, peek)
 	if err != nil {
 		return
 	}
-	expireAt = hdr.expireAt
-	if cap(buf) >= int(hdr.valLen) {
-		value = buf[:hdr.valLen]
+	expireAt = expiry
+	if cap(buf) >= int(valLen) {
+		value = buf[:valLen]
 	} else {
-		value = make([]byte, hdr.valLen)
+		value = make([]byte, valLen)
 	}
-
-	seg.rb.readFullAt(value, ptrOffset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
+	seg.rb.readFullAt(value, valuePos)
 	if !peek {
 		seg.recordHit()
 	}
@@ -393,12 +399,11 @@ func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byt
 // view provides zero-copy access to the element's value, without copying to
 // an intermediate buffer.
 func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek bool) (err error) {
-	hdr, ptrOffset, err := seg.locate(key, hashVal, peek)
+	valuePos, valLen, _, err := seg.locate(key, hashVal, peek)
 	if err != nil {
-		return
+		return err
 	}
-	start := ptrOffset + ENTRY_HDR_SIZE + int64(hdr.keyLen)
-	val, err := seg.rb.Slice(start, int64(hdr.valLen))
+	val, err := seg.rb.Slice(valuePos, int64(valLen))
 	if err != nil {
 		return err
 	}
@@ -409,39 +414,57 @@ func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek
 	return
 }
 
-func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entryHdr, ptrOffset int64, err error) {
+// locate reads the resident header fields needed by Get and GetFn. The
+// caller holds the segment mutex, so the matched entry remains resident.
+func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (valuePos int64, valLen, expiry uint32, err error) {
 	slotId := seg.slotID(hashVal)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
 	if !match {
-		err = ErrNotFound
 		if !peek {
 			addLockedCounter(&seg.missCount, 1)
 		}
-		return
+		return 0, 0, 0, ErrNotFound
 	}
 	ptr := &slot[idx]
+	headerIndex := seg.rb.getDataOff(ptr.offset)
+	// Use the native-endian header bytes in place when the read prefix is
+	// contiguous; only a prefix that wraps needs a temporary buffer.
+	var split [entryReadHeaderSize]byte
+	var header []byte
+	if len(seg.rb.data)-headerIndex >= entryReadHeaderSize {
+		header = seg.rb.data[headerIndex : headerIndex+entryReadHeaderSize]
+	} else {
+		seg.rb.readFullAt(split[:], ptr.offset)
+		header = split[:]
+	}
+	expiry = binary.NativeEndian.Uint32(header[entryExpireAtOffset:])
+	valLen = binary.NativeEndian.Uint32(header[entryValLenOffset:])
+	// lookup has matched both the key and its length.
+	valuePos = ptr.offset + ENTRY_HDR_SIZE + int64(len(key))
 
-	var hdrBuf [ENTRY_HDR_SIZE]byte
-	seg.rb.readFullAt(hdrBuf[:], ptr.offset)
-	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
 	if !peek {
 		now := seg.timer.Now()
-		if isExpired(hdr.expireAt, now) {
+		if isExpired(expiry, now) {
 			seg.delEntryPtr(slotId, slot, idx)
 			addLockedCounter(&seg.totalExpired, 1)
-			err = ErrNotFound
 			addLockedCounter(&seg.missCount, 1)
-			return
+			return 0, 0, 0, ErrNotFound
 		}
-		if now != hdr.accessTime {
-			addLockedCounter(&seg.totalTime, int64(now)-int64(hdr.accessTime))
-			hdr.accessTime = now
-			seg.rb.WriteAt(hdrBuf[:], ptr.offset)
+		accessTime := binary.NativeEndian.Uint32(header[:4])
+		if now != accessTime {
+			addLockedCounter(&seg.totalTime, int64(now)-int64(accessTime))
+			if len(seg.rb.data)-headerIndex >= 4 {
+				binary.NativeEndian.PutUint32(seg.rb.data[headerIndex:headerIndex+4], now)
+			} else {
+				var access [4]byte
+				binary.NativeEndian.PutUint32(access[:], now)
+				_, _ = seg.rb.WriteAt(access[:], ptr.offset)
+			}
 		}
 	}
-	return *hdr, ptr.offset, nil
+	return valuePos, valLen, expiry, nil
 }
 
 func (seg *segment) del(key []byte, hashVal uint64) (affected bool) {
