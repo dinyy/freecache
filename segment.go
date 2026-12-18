@@ -3,6 +3,7 @@ package freecache
 import (
 	"errors"
 	"math"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -38,29 +39,34 @@ type entryHdr struct {
 // A segment indexes its ring buffer with up to 256 slots.
 // Each slot holds entry pointers ordered by hash16.
 type segment struct {
-	rb            RingBuf // ring buffer that stores data
-	segId         int
-	slotMask      uint8 // active slot count minus one, in the padding before the counters
-	missCount     int64
-	hitCount      int64
-	entryCount    int64
-	totalCount    int64      // number of entries in ring buffer, including deleted entries.
-	totalTime     int64      // used to calculate least recent used entry.
-	timer         Timer      // Timer giving current time
-	totalEvacuate int64      // used for debug
-	totalExpired  int64      // used for debug
-	overwrites    int64      // used for debug
-	touched       int64      // used for debug
-	vacuumLen     int64      // up to vacuumLen, new data can be written without overwriting old data.
-	slotLens      [256]int32 // The actual length for every slot.
-	slotCap       int32      // max number of entry pointers a slot can hold.
-	slotsData     []entryPtr // shared by the active slots
+	rb    RingBuf // ring buffer that stores data.
+	timer Timer   // gives the current time.
+
+	// Keep each shard's mutex beside its frequently updated counters.
+	// Separate shards no longer contend for a shared line of mutexes.
+	// The typed hit counter also ensures 64-bit alignment on 32-bit Go.
+	mu         sync.Mutex
+	hitCount   atomic.Int64
+	missCount  int64
+	overwrites int64
+	totalTime  int64 // used to calculate least recently used entry.
+	touched    int64
+	entryCount int64
+	totalCount int64 // number of entries in ring buffer, including deleted entries.
+
+	totalEvacuate int64
+	totalExpired  int64
+	vacuumLen     int64      // bytes available without overwriting live data.
+	slotMask      uint8      // active slot count minus one.
+	_             [7]byte    // keep the segment stride a multiple of 64 bytes on 64-bit Go.
+	slotLens      [256]int32 // actual length of each slot.
+	slotCap       int32      // maximum number of entry pointers per slot.
+	slotsData     []entryPtr // shared by the active slots.
 }
 
-func (seg *segment) init(data []byte, segId int, timer Timer) {
+func (seg *segment) init(data []byte, timer Timer) {
 	bufSize := len(data)
 	seg.rb.data = data
-	seg.segId = segId
 	seg.timer = timer
 	seg.vacuumLen = int64(bufSize)
 	// Use a power of two so lookup can mask the hash. Keep the initial
@@ -268,7 +274,7 @@ func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byt
 
 	seg.rb.readFullAt(value, ptrOffset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
 	if !peek {
-		atomic.AddInt64(&seg.hitCount, 1)
+		seg.hitCount.Add(1)
 	}
 	return
 }
@@ -287,7 +293,7 @@ func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek
 	}
 	err = fn(val)
 	if !peek {
-		atomic.AddInt64(&seg.hitCount, 1)
+		seg.hitCount.Add(1)
 	}
 	return
 }
@@ -480,7 +486,7 @@ func (seg *segment) resetStatistics() {
 	atomic.StoreInt64(&seg.totalEvacuate, 0)
 	atomic.StoreInt64(&seg.totalExpired, 0)
 	atomic.StoreInt64(&seg.overwrites, 0)
-	atomic.StoreInt64(&seg.hitCount, 0)
+	seg.hitCount.Store(0)
 	atomic.StoreInt64(&seg.missCount, 0)
 }
 
@@ -495,7 +501,7 @@ func (seg *segment) clear() {
 	}
 	clear(seg.slotLens[:slots])
 
-	atomic.StoreInt64(&seg.hitCount, 0)
+	seg.hitCount.Store(0)
 	atomic.StoreInt64(&seg.missCount, 0)
 	atomic.StoreInt64(&seg.entryCount, 0)
 	atomic.StoreInt64(&seg.totalCount, 0)

@@ -276,7 +276,7 @@ func TestViewCallbackPanicReleasesLock(t *testing.T) {
 
 			// Check the lock before exercising the API so a regression fails
 			// immediately instead of hanging the test suite.
-			lock := &cache.locks[hashFunc(key)&segmentAndOpVal]
+			lock := &cache.segments[hashFunc(key)&segmentAndOpVal].mu
 			if !lock.TryLock() {
 				t.Fatal("segment lock was not released after callback panic")
 			}
@@ -1038,7 +1038,7 @@ func TestSegmentIndexSize(t *testing.T) {
 		{32768, 256},
 	} {
 		var seg segment
-		seg.init(make([]byte, tc.ringBytes), 0, defaultTimer{})
+		seg.init(make([]byte, tc.ringBytes), defaultTimer{})
 		if len(seg.slotsData) != tc.slots || int(seg.slotMask)+1 != tc.slots {
 			t.Errorf("%d-byte ring: got %d pointers and mask %#x, want %d slots",
 				tc.ringBytes, len(seg.slotsData), seg.slotMask, tc.slots)

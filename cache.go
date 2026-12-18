@@ -2,7 +2,6 @@ package freecache
 
 import (
 	"encoding/binary"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
@@ -19,7 +18,6 @@ const (
 
 // Cache is a freecache instance.
 type Cache struct {
-	locks    [segmentCount]sync.Mutex
 	segments [segmentCount]segment
 }
 
@@ -56,7 +54,7 @@ func NewCacheCustomTimer(size int, timer Timer) (cache *Cache) {
 		if len(block) == 0 {
 			block = make([]byte, min(ringsPerBlock, segmentCount-i)*stride)
 		}
-		cache.segments[i].init(block[:ringSize:ringSize], i, timer)
+		cache.segments[i].init(block[:ringSize:ringSize], timer)
 		block = block[stride:]
 	}
 	return
@@ -68,10 +66,10 @@ func NewCacheCustomTimer(size int, timer Timer) (cache *Cache) {
 // but it can be evicted when cache is full.
 func (cache *Cache) Set(key, value []byte, expireSeconds int) (err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	err = cache.segments[segID].set(key, value, hashVal, expireSeconds)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	err = seg.set(key, value, hashVal, expireSeconds)
+	seg.mu.Unlock()
 	return
 }
 
@@ -79,20 +77,20 @@ func (cache *Cache) Set(key, value []byte, expireSeconds int) (err error) {
 // but it can be evicted when cache is full.
 func (cache *Cache) Touch(key []byte, expireSeconds int) (err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	err = cache.segments[segID].touch(key, hashVal, expireSeconds)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	err = seg.touch(key, hashVal, expireSeconds)
+	seg.mu.Unlock()
 	return
 }
 
 // Get returns the value or not found error.
 func (cache *Cache) Get(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	value, _, err = cache.segments[segID].get(key, nil, hashVal, false)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	value, _, err = seg.get(key, nil, hashVal, false)
+	seg.mu.Unlock()
 	return
 }
 
@@ -145,14 +143,14 @@ func (cache *Cache) getBatch(keys [][]byte) (values [][]byte, errs []error) {
 			continue
 		}
 		seg := &cache.segments[segID]
-		cache.locks[segID].Lock()
+		seg.mu.Lock()
 		for pos != 0 {
 			i := pos - 1
 			loc := locs[i]
 			values[i], _, errs[i] = seg.get(keys[i], nil, loc.hashVal, false)
 			pos = loc.next
 		}
-		cache.locks[segID].Unlock()
+		seg.mu.Unlock()
 	}
 	return values, errs
 }
@@ -168,10 +166,10 @@ func (cache *Cache) getBatch(keys [][]byte) (values [][]byte, errs []error) {
 // not be called. Errors returned by the function will be propagated.
 func (cache *Cache) GetFn(key []byte, fn func([]byte) error) (err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	defer cache.locks[segID].Unlock()
-	err = cache.segments[segID].view(key, fn, hashVal, false)
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	defer seg.mu.Unlock()
+	err = seg.view(key, fn, hashVal, false)
 	return
 }
 
@@ -179,13 +177,13 @@ func (cache *Cache) GetFn(key []byte, fn func([]byte) error) (err error) {
 // it sets a new key, value and expiration for a cache entry and stores it in the cache, returns nil in that case
 func (cache *Cache) GetOrSet(key, value []byte, expireSeconds int) (retValue []byte, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	defer cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	defer seg.mu.Unlock()
 
-	retValue, _, err = cache.segments[segID].get(key, nil, hashVal, false)
+	retValue, _, err = seg.get(key, nil, hashVal, false)
 	if err != nil {
-		err = cache.segments[segID].set(key, value, hashVal, expireSeconds)
+		err = seg.set(key, value, hashVal, expireSeconds)
 	}
 	return
 }
@@ -197,15 +195,15 @@ func (cache *Cache) GetOrSet(key, value []byte, expireSeconds int) (retValue []b
 // with a bool value to indicate whether an existing record was found
 func (cache *Cache) SetAndGet(key, value []byte, expireSeconds int) (retValue []byte, found bool, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	defer cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	defer seg.mu.Unlock()
 
-	retValue, _, err = cache.segments[segID].get(key, nil, hashVal, false)
+	retValue, _, err = seg.get(key, nil, hashVal, false)
 	if err == nil {
 		found = true
 	}
-	err = cache.segments[segID].set(key, value, hashVal, expireSeconds)
+	err = seg.set(key, value, hashVal, expireSeconds)
 	return
 }
 
@@ -217,11 +215,11 @@ func (cache *Cache) SetAndGet(key, value []byte, expireSeconds int) (retValue []
 // value indicating the value was replaced and error if any
 func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bool, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	defer cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	defer seg.mu.Unlock()
 
-	retValue, _, err := cache.segments[segID].get(key, nil, hashVal, false)
+	retValue, _, err := seg.get(key, nil, hashVal, false)
 	if err == nil {
 		found = true
 	} else {
@@ -231,7 +229,7 @@ func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bo
 	if !replaced {
 		return
 	}
-	err = cache.segments[segID].set(key, value, hashVal, expireSeconds)
+	err = seg.set(key, value, hashVal, expireSeconds)
 	return
 }
 
@@ -240,10 +238,10 @@ func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bo
 // returned without error
 func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	value, _, err = cache.segments[segID].get(key, nil, hashVal, true)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	value, _, err = seg.get(key, nil, hashVal, true)
+	seg.mu.Unlock()
 	return
 }
 
@@ -252,10 +250,10 @@ func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 // returned without error
 func (cache *Cache) PeekWithExpiration(key []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	value, expireAt, err = cache.segments[segID].get(key, nil, hashVal, true)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	value, expireAt, err = seg.get(key, nil, hashVal, true)
+	seg.mu.Unlock()
 	return
 }
 
@@ -272,10 +270,10 @@ func (cache *Cache) PeekWithExpiration(key []byte) (value []byte, expireAt uint3
 // returned without error
 func (cache *Cache) PeekFn(key []byte, fn func([]byte) error) (err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	defer cache.locks[segID].Unlock()
-	err = cache.segments[segID].view(key, fn, hashVal, true)
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	defer seg.mu.Unlock()
+	err = seg.view(key, fn, hashVal, true)
 	return
 }
 
@@ -283,20 +281,20 @@ func (cache *Cache) PeekFn(key []byte, fn func([]byte) error) (err error) {
 // This method doesn't allocate memory when the capacity of buf is greater or equal to value.
 func (cache *Cache) GetWithBuf(key, buf []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	value, _, err = cache.segments[segID].get(key, buf, hashVal, false)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	value, _, err = seg.get(key, buf, hashVal, false)
+	seg.mu.Unlock()
 	return
 }
 
 // GetWithExpiration returns the value with expiration or not found error.
 func (cache *Cache) GetWithExpiration(key []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	value, expireAt, err = cache.segments[segID].get(key, nil, hashVal, false)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	value, expireAt, err = seg.get(key, nil, hashVal, false)
+	seg.mu.Unlock()
 	return
 }
 
@@ -304,30 +302,30 @@ func (cache *Cache) GetWithExpiration(key []byte) (value []byte, expireAt uint32
 // This method doesn't allocate memory when the capacity of buf is greater or equal to value.
 func (cache *Cache) GetWithExpirationAndBuf(key []byte, buf []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	value, expireAt, err = cache.segments[segID].get(key, buf, hashVal, false)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	value, expireAt, err = seg.get(key, buf, hashVal, false)
+	seg.mu.Unlock()
 	return
 }
 
 // TTL returns the TTL time left for a given key or a not found error.
 func (cache *Cache) TTL(key []byte) (timeLeft uint32, err error) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	timeLeft, err = cache.segments[segID].ttl(key, hashVal)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	timeLeft, err = seg.ttl(key, hashVal)
+	seg.mu.Unlock()
 	return
 }
 
 // Del deletes an item in the cache by key and returns true or false if a delete occurred.
 func (cache *Cache) Del(key []byte) (affected bool) {
 	hashVal := hashFunc(key)
-	segID := hashVal & segmentAndOpVal
-	cache.locks[segID].Lock()
-	affected = cache.segments[segID].del(key, hashVal)
-	cache.locks[segID].Unlock()
+	seg := &cache.segments[hashVal&segmentAndOpVal]
+	seg.mu.Lock()
+	affected = seg.del(key, hashVal)
+	seg.mu.Unlock()
 	return
 }
 
@@ -402,7 +400,7 @@ func (cache *Cache) AverageAccessTime() int64 {
 // HitCount is a metric that returns number of times a key was found in the cache.
 func (cache *Cache) HitCount() (count int64) {
 	for i := range cache.segments {
-		count += atomic.LoadInt64(&cache.segments[i].hitCount)
+		count += cache.segments[i].hitCount.Load()
 	}
 	return
 }
@@ -450,17 +448,19 @@ func (cache *Cache) TouchedCount() (touchedCount int64) {
 // Clear clears the cache.
 func (cache *Cache) Clear() {
 	for i := range cache.segments {
-		cache.locks[i].Lock()
-		cache.segments[i].clear()
-		cache.locks[i].Unlock()
+		seg := &cache.segments[i]
+		seg.mu.Lock()
+		seg.clear()
+		seg.mu.Unlock()
 	}
 }
 
 // ResetStatistics refreshes the current state of the statistics.
 func (cache *Cache) ResetStatistics() {
 	for i := range cache.segments {
-		cache.locks[i].Lock()
-		cache.segments[i].resetStatistics()
-		cache.locks[i].Unlock()
+		seg := &cache.segments[i]
+		seg.mu.Lock()
+		seg.resetStatistics()
+		seg.mu.Unlock()
 	}
 }
