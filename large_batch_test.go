@@ -7,6 +7,55 @@ import (
 	"testing"
 )
 
+func TestLargeMultiGetValueOwnership(t *testing.T) {
+	cache := NewCache(4 << 20)
+	sizes := []int{0, 1, 7, 63, 64, 127, 255, 256, 257, 511, 512, 513, 1024}
+	// Repeat every key, including a miss, across result buffers and batches.
+	keys := smallCacheBenchmarkKeys(len(sizes) + 1)
+	want := make([][]byte, len(sizes))
+	for i, n := range sizes {
+		want[i] = bytes.Repeat([]byte{byte(i + 1)}, n)
+		if err := cache.Set(keys[i][:], want[i], 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := make([][]byte, 8193)
+	for i := range req {
+		req[i] = keys[i%len(keys)][:]
+	}
+	for _, width := range []int{4095, 4096, 8193} {
+		values, errs := cache.MultiGet(req[:width])
+		other, _ := cache.MultiGet(req[:width])
+		for i, v := range values {
+			j := i % len(keys)
+			if j == len(sizes) {
+				if errs[i] != ErrNotFound || v != nil {
+					t.Fatalf("index %d: expected a miss", i)
+				}
+				continue
+			}
+			if errs[i] != nil || !bytes.Equal(v, want[j]) || cap(v) != len(v) || (sizes[j] == 0 && v != nil) {
+				t.Fatalf("index %d: invalid value, len=%d cap=%d err=%v", i, len(v), cap(v), errs[i])
+			}
+			// Neither direct writes nor appending may affect another result.
+			if len(v) > 0 {
+				v[0] ^= 0xff
+			}
+			values[i] = append(v, 0xff)
+		}
+		for i, v := range other {
+			if j := i % len(keys); j < len(sizes) && !bytes.Equal(v, want[j]) {
+				t.Fatalf("index %d: writes escaped into another batch", i)
+			}
+		}
+		for i, expected := range want {
+			if value, err := cache.Get(keys[i][:]); err != nil || !bytes.Equal(value, expected) {
+				t.Fatalf("key %d: writes escaped into the cache", i)
+			}
+		}
+	}
+}
+
 func TestLargeMultiGetConsistency(t *testing.T) {
 	// A large, distributed resident set exercises the prefetch path on ARM64.
 	// Include expired entries, misses, and duplicate keys that expire mid-batch.
