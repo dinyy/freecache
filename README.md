@@ -29,6 +29,23 @@ FreeCache should be many times faster than single lock protected built-in map.
     BenchmarkCacheGet        3000000               517 ns/op
     BenchmarkMapGet         10000000               212 ns/op
 
+### Tango on Kunpeng 950
+
+For Linux/arm64 deployments built with Tango, use the opt-in build profile in `scripts/tango-kunpeng.sh`. The profile uses `GOARM64=v8.0` and `GOEXPERIMENT=memmoveopt`, with `-gcflags=github.com/coocood/freecache=-d=aarch64ldst=all`. It was evaluated with Tango Go 1.26.4 (revision `cbc29cb1f742d3e06638be64c58291dd876ce9e7`).
+
+```sh
+TANGO_GO=/path/to/tango/bin/go ./scripts/tango-kunpeng.sh build -o freecache-server ./server
+```
+
+Applications using Freecache can invoke the same script by its absolute path from their own Go module. The compiler and runtime settings are applied as part of the application build.
+
+The fixed-workload benchmarks in `benchmarks/kunpeng` exercise the public single-read and batch-read APIs with per-worker operation counts. Pin each run to the same NUMA node and use matching CPU placement when comparing versions.
+
+```sh
+TANGO_GO=/path/to/tango/bin/go ./scripts/tango-kunpeng.sh test \
+  -run '^$' -bench '^BenchmarkFixedResident' -cpu=24 -benchtime=2s ./benchmarks/kunpeng
+```
+
 ## Example Usage
 
 ```go
