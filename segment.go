@@ -571,6 +571,18 @@ func (seg *segment) unlinkEntryPtr(slotId uint8, slot []entryPtr, idx int) {
 }
 
 func entryPtrIdx(slot []entryPtr, hash16 uint16) (idx int) {
+	// On ARM64, avoid binary search for short slots. Check the first
+	// entry before scanning so ties still return the first matching hash.
+	if runtime.GOARCH == "arm64" && len(slot) <= 12 {
+		if len(slot) == 0 || slot[0].hash16 >= hash16 {
+			return
+		}
+		idx = 1
+		for idx < len(slot) && slot[idx].hash16 < hash16 {
+			idx++
+		}
+		return
+	}
 	high := len(slot)
 	for idx < high {
 		mid := (idx + high) >> 1
