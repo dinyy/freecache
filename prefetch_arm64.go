@@ -3,6 +3,7 @@ package freecache
 import (
 	"math"
 	"sync/atomic"
+	"unsafe"
 )
 
 const batchPrefetch = true
@@ -75,16 +76,42 @@ func (cache *Cache) getLargeBatch(keys [][]byte) (values [][]byte, errs []error)
 			if ahead != 0 && !seg.prefetchWorthwhile(locs[pos-1].hashVal, locs[ahead-1].hashVal) {
 				ahead = 0
 			}
-			// The hint is refreshed before each read, because a prior read
-			// may have removed an expired entry from the slot.
-			for ahead != 0 {
-				next := locs[ahead-1]
-				seg.prefetchKey(next.hashVal)
-				ahead = next.next
-				i := pos - 1
-				loc := locs[i]
-				values[i], errs[i] = seg.readBatchValue(keys[i], loc.hashVal, &buffers)
-				pos = loc.next
+			// Add index hints for dense batches admitted without another
+			// in-flight large batch. Other batches use ring-only hints.
+			const minIndexPrefetchKeys = 32768
+			const minEntriesPerSlot = 8
+			const slotPrefetchDistance = 8
+			if ahead != 0 && running == 1 && len(keys) >= minIndexPrefetchKeys &&
+				atomic.LoadInt64(&seg.entryCount) >= (int64(seg.slotMask)+1)*minEntriesPerSlot {
+				far := ahead
+				for i := prefetchDistance; i < slotPrefetchDistance && far != 0; i++ {
+					far = locs[far-1].next
+				}
+				for ahead != 0 {
+					if far != 0 {
+						next := locs[far-1]
+						seg.prefetchSlot(next.hashVal)
+						far = next.next
+					}
+					next := locs[ahead-1]
+					seg.prefetchKey(next.hashVal)
+					ahead = next.next
+					i := pos - 1
+					loc := locs[i]
+					values[i], errs[i] = seg.readBatchValue(keys[i], loc.hashVal, &buffers)
+					pos = loc.next
+				}
+			} else {
+				// Refresh the hint before each read. Expiry can shift a slot.
+				for ahead != 0 {
+					next := locs[ahead-1]
+					seg.prefetchKey(next.hashVal)
+					ahead = next.next
+					i := pos - 1
+					loc := locs[i]
+					values[i], errs[i] = seg.readBatchValue(keys[i], loc.hashVal, &buffers)
+					pos = loc.next
+				}
 			}
 		}
 		for pos != 0 {
@@ -128,4 +155,16 @@ func (seg *segment) prefetchWorthwhile(first, next uint32) bool {
 	// prefetching has little opportunity to hide a cache miss.
 	const minSpan = 32 << 10
 	return delta <= -minSpan || delta >= minSpan
+}
+
+//go:noescape
+func prefetchSlotRead(addr *byte)
+
+// Load the start of a future slot before looking up its ring entry.
+// The slot is inspected later under the same segment lock.
+func (seg *segment) prefetchSlot(hashVal uint32) {
+	slot := seg.getSlot(seg.slotID(uint64(hashVal)))
+	if len(slot) != 0 {
+		prefetchSlotRead((*byte)(unsafe.Pointer(&slot[0])))
+	}
 }
