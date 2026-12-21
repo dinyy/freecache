@@ -57,10 +57,17 @@ func TestLargeMultiGetValueOwnership(t *testing.T) {
 }
 
 func TestLargeMultiGetConsistency(t *testing.T) {
-	// A large, distributed resident set exercises the prefetch path on ARM64.
+	t.Run("distributed", func(t *testing.T) {
+		checkLargeMultiGetConsistency(t, 1<<17, 1<<14, 32<<20)
+	})
+	t.Run("dense", func(t *testing.T) {
+		checkLargeMultiGetConsistency(t, 1<<20, 1<<15, 128<<20)
+	})
+}
+
+func checkLargeMultiGetConsistency(t *testing.T, resident, width, cacheSize int) {
+	t.Helper()
 	// Include expired entries, misses, and duplicate keys that expire mid-batch.
-	const resident = 1 << 17
-	const width = 1 << 14
 	keys := smallCacheBenchmarkKeys(resident + width/11 + 1)
 
 	var callsA, callsB uint32
@@ -79,8 +86,8 @@ func TestLargeMultiGetConsistency(t *testing.T) {
 		callsB++
 		return 100 + callsB/77
 	}}
-	a := NewCacheCustomTimer(32<<20, timerA)
-	b := NewCacheCustomTimer(32<<20, timerB)
+	a := NewCacheCustomTimer(cacheSize, timerA)
+	b := NewCacheCustomTimer(cacheSize, timerB)
 	for i := 0; i < resident; i++ {
 		var value [64]byte
 		binary.LittleEndian.PutUint64(value[:], uint64(i))
@@ -95,7 +102,7 @@ func TestLargeMultiGetConsistency(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if a.EntryCount() != resident || b.EntryCount() != resident {
+	if a.EntryCount() != int64(resident) || b.EntryCount() != int64(resident) {
 		t.Fatal("working set was not fully resident")
 	}
 
