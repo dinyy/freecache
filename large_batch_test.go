@@ -7,6 +7,52 @@ import (
 	"testing"
 )
 
+func TestMultiGetPublishesEachHit(t *testing.T) {
+	var cache *Cache
+	var expected int64
+	active := false
+	timer := &mockTimer{nowCallback: func() uint32 {
+		// The next lookup must see the previous hit, even inside a batch.
+		if active {
+			if got := cache.HitCount(); got != expected {
+				t.Fatalf("hit count = %d, want %d", got, expected)
+			}
+			expected++
+		}
+		return 100
+	}}
+	cache = NewCacheCustomTimer(8<<20, timer)
+	keys := benchmarkSegmentKeys(2, 1)
+	for i := range keys {
+		if err := cache.Set(keys[i][:], []byte{byte(i)}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, width := range []int{100, 4096} {
+		cache.ResetStatistics()
+		// Start the two segments at different counts.
+		if _, err := cache.Get(keys[0][:]); err != nil {
+			t.Fatal(err)
+		}
+		request := make([][]byte, width)
+		for i := range request {
+			request[i] = keys[i%2][:]
+		}
+		expected = 1
+		active = true
+		values, errs := cache.MultiGet(request)
+		active = false
+		for i, value := range values {
+			if errs[i] != nil || len(value) != 1 || value[0] != byte(i%2) {
+				t.Fatalf("width %d, invalid result at %d", width, i)
+			}
+		}
+		if got := cache.HitCount(); got != int64(width)+1 || got != expected {
+			t.Fatalf("width %d, hit count = %d, timer expects %d", width, got, expected)
+		}
+	}
+}
+
 func TestMultiGetValueRuns(t *testing.T) {
 	// Keep all keys in one segment so misses and changes in value size
 	// interrupt runs in exactly the order below.

@@ -16,7 +16,7 @@ func (b *batchBuffer) read(seg *segment, key []byte, hash uint64, remaining int)
 	}
 	value := b.alloc(n, remaining)
 	seg.rb.readFullAt(value, pos)
-	seg.recordHit()
+	seg.recordBatchHit()
 	return value, nil
 }
 
@@ -77,6 +77,16 @@ func (seg *segment) readBatchValue(key []byte, hashVal uint32, buffers *batchVal
 	}
 	value := buffers.alloc(n)
 	seg.rb.readFullAt(value, pos)
-	seg.recordHit()
+	seg.recordBatchHit()
 	return value, nil
+}
+
+// The caller holds the segment lock, which serializes increments and
+// resets. Publish every hit atomically so HitCount can run without the lock.
+func (seg *segment) recordBatchHit() {
+	count := seg.hitCount.Load() + 1
+	seg.hitCount.Store(count)
+	if count&(spinProbeInterval-1) == 0 {
+		seg.scheduleSpinProbe(count)
+	}
 }
