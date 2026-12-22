@@ -335,6 +335,11 @@ func (seg *segment) lockReadContended(mode uint32) {
 func (seg *segment) lockRead() {
 	if runtime.GOARCH == "arm64" {
 		mode := seg.spinState.Load()
+		// On quiet shards, request the lock line for the upcoming CAS.
+		// Avoid issuing ownership hints while readers or writers queue.
+		if mode == spinOff {
+			prefetchReadLock(&seg.mu)
+		}
 		// These exact values also imply there are no regular waiters.
 		if mode == spinProbe || mode == spinActive {
 			seg.lockReadContended(mode)

@@ -2,11 +2,21 @@ package freecache
 
 import (
 	"math"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
 
 const batchPrefetch = true
+
+// prefetchLock hints at the write performed by mutex acquisition.
+// It does not inspect or change the state of the mutex.
+//
+//go:noescape
+func prefetchLock(mu *sync.Mutex)
+
+//go:noescape
+func prefetchReadLock(mu *sync.Mutex)
 
 // prefetchRead hints that the address will be read soon.
 //

@@ -1,5 +1,48 @@
 package freecache
 
+// Ordinary batches can be sparse. Wait for consecutive hits of the same
+// size before reserving storage for more than one result.
+type batchBuffer struct {
+	tail []byte
+	size uint32
+	run  int
+}
+
+func (b *batchBuffer) read(seg *segment, key []byte, hash uint64, remaining int) ([]byte, error) {
+	pos, n, _, err := seg.locate(key, hash, false)
+	if err != nil {
+		b.run = 0
+		return nil, err
+	}
+	value := b.alloc(n, remaining)
+	seg.rb.readFullAt(value, pos)
+	seg.recordHit()
+	return value, nil
+}
+
+func (b *batchBuffer) alloc(n uint32, remaining int) []byte {
+	if n != b.size {
+		b.size = n
+		b.run = 0
+	}
+	b.run++
+	if n == 0 {
+		return nil
+	}
+	if int(n) > len(b.tail) {
+		if b.run < 4 || n > 512 {
+			return make([]byte, n)
+		}
+		// Grow only as far as the observed run, capped at 2 KiB per
+		// allocation even when the batch contains thousands of keys.
+		count := min(b.run, remaining, 2048/int(n))
+		b.tail = make([]byte, count*int(n))
+	}
+	value := b.tail[:n:n]
+	b.tail = b.tail[n:]
+	return value
+}
+
 // Each batch owns its output blocks. Keep tiny results separate so retaining
 // one value of up to 128 bytes keeps at most 4 KiB of value storage live.
 type batchValueBuffers struct {

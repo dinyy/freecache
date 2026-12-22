@@ -7,6 +7,47 @@ import (
 	"testing"
 )
 
+func TestMultiGetValueRuns(t *testing.T) {
+	// Keep all keys in one segment so misses and changes in value size
+	// interrupt runs in exactly the order below.
+	cache := NewCache(8 << 20)
+	keys := benchmarkSegmentKeys(6, 0)
+	values := [][]byte{
+		bytes.Repeat([]byte{1}, 64),
+		bytes.Repeat([]byte{2}, 64),
+		bytes.Repeat([]byte{3}, 79),
+		bytes.Repeat([]byte{4}, 513),
+		nil,
+	}
+	for i, value := range values {
+		if err := cache.Set(keys[i][:], value, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	order := []int{0, 1, 0, 1, 5, 4, 2, 2, 2, 2, 3, 0, 1, 0, 1, 0, 1}
+	request := make([][]byte, len(order))
+	for i, id := range order {
+		request[i] = keys[id][:]
+	}
+	got, errs := cache.MultiGet(request)
+	for i, id := range order {
+		if id == len(values) {
+			if errs[i] != ErrNotFound || got[i] != nil {
+				t.Fatalf("result %d: expected a miss", i)
+			}
+			continue
+		}
+		v := got[i]
+		if errs[i] != nil || !bytes.Equal(v, values[id]) || cap(v) != len(v) || (len(v) == 0 && v != nil) {
+			t.Fatalf("result %d: incorrect or overlapping value", i)
+		}
+		if len(v) > 0 {
+			v[0]++
+		}
+		got[i] = append(v, 0xff)
+	}
+}
+
 func TestLargeMultiGetValueOwnership(t *testing.T) {
 	cache := NewCache(4 << 20)
 	sizes := []int{0, 1, 7, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025}

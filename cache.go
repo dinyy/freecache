@@ -99,7 +99,7 @@ func (cache *Cache) Get(key []byte) (value []byte, err error) {
 // MultiGet returns values and errors for the given keys. The returned slices
 // have the same length as keys; values[i] and errs[i] correspond to keys[i].
 // A miss is represented by values[i] == nil and errs[i] == ErrNotFound.
-// Values can be modified independently. Large batches may store several
+// Values can be modified independently. A batch may store several
 // values in one allocation, so retaining a value can keep its block alive.
 // MultiGet reduces lock contention by grouping keys by segment and acquiring
 // each segment lock at most once.
@@ -146,17 +146,31 @@ func (cache *Cache) getBatch(keys [][]byte) (values [][]byte, errs []error) {
 
 	values = make([][]byte, len(keys))
 	errs = make([]error, len(keys))
-	for segID := range heads {
+	var buffer batchBuffer
+	remaining := len(keys)
+	for segID := 0; segID < len(heads); {
 		pos := heads[segID]
+		seg := &cache.segments[segID]
+		segID++
 		if pos == 0 {
 			continue
 		}
-		seg := &cache.segments[segID]
+		if batchPrefetch {
+			// Start fetching the next lock's cache line while we read this
+			// segment. Only the caller's private index is inspected here.
+			for segID < len(heads) && heads[segID] == 0 {
+				segID++
+			}
+			if segID < len(heads) {
+				prefetchLock(&cache.segments[segID].mu)
+			}
+		}
 		seg.lockRegular()
 		for pos != 0 {
 			i := pos - 1
 			loc := locs[i]
-			values[i], _, errs[i] = seg.get(keys[i], nil, loc.hashVal, false)
+			values[i], errs[i] = buffer.read(seg, keys[i], loc.hashVal, remaining)
+			remaining--
 			pos = loc.next
 		}
 		seg.mu.Unlock()
